@@ -13,10 +13,12 @@
 // Behaviour:
 //   - updateLoadCell() must be called on every loop() pass; HX711_ADC reads
 //     one conversion at a time and needs the frequent polling.
-//   - No automatic tare on boot: the HMI sends TARE (or use the serial command)
-//     so a controller reboot never destroys the drying session's zero point.
+//   - The sketch auto-tares on boot only when no drying session was restored
+//     (see setup()), so a controller-only reboot still shows weight. An active
+//     session keeps its saved zero reference — the HMI's boot-time TARE is
+//     ignored while a session is active.
 //   - Calibration factor is persisted in ESP32 NVS (Preferences) under
-//     namespace "loadcell", key "factor", and restored on every boot.
+//     namespace "loadcell", key "factor_v2", and restored on every boot.
 //
 // Bench serial commands (115200 baud, "Newline" line ending):
 //   HELP                show this list
@@ -74,6 +76,20 @@ uint32_t loadCellLastDataMs = 0;
 
 // Defined below; initLoadCell() polls it while waiting for the first sample.
 bool updateLoadCell();
+
+// HX711_ADC shifts the 24-bit value out by bit-banging SCK. If an interrupt
+// keeps SCK HIGH for more than ~60 us the HX711 can latch into power-down
+// mode and stop converting. The library's SCK_DISABLE_INTERRUPTS option
+// defaults to 0, so wrap every read here instead of depending on a patched
+// copy of the library. The critical section is only ~27 SCK pulses (tens of
+// microseconds) and runs at most once per conversion, so Wi-Fi/ESP-NOW is
+// not affected.
+static inline uint8_t loadCellUpdateSafe() {
+    noInterrupts();
+    uint8_t updated = loadCell.update();
+    interrupts();
+    return updated;
+}
 
 // Serial weight stream (bench diagnostics)
 bool     loadCellStreamEnabled  = true;
@@ -150,32 +166,17 @@ void loadCellSetOffset(long offset) {
     loadCellKg = loadCell.getData();   // refresh the cache with the new zero
 }
 
-// --- Lifecycle ----------------------------------------------
-void initLoadCell() {
-    loadCell.begin();
+// Fill the moving-average dataset with conversions. HX711_ADC needs one
+// update() per sample; this also gives the converter time to finish its first
+// conversion after power-up. Bounded so a missing HX711 never hangs boot.
+static int loadCellSettle(uint32_t durationMs, uint32_t extraMs) {
+    const int      needed   = loadCell.getSamplesInUse() + 2;   // + ignore-high/low
+    int            samples  = 0;
+    uint32_t       started  = millis();
+    const uint32_t hardStop = durationMs + extraMs;
 
-    // begin() configures DOUT as a plain INPUT. A pull-up keeps the line HIGH
-    // when the HX711 is unpowered, so floating noise is never mistaken for a
-    // conversion (the HX711's push-pull output overrides it when powered).
-    pinMode(LOADCELL_DOUT_PIN, INPUT_PULLUP);
-
-    loadCellRestoreFactor();
-
-    // HX711_ADC's start(t) waits against the *absolute* millis() value, so it
-    // only behaves as intended when called at the very start of setup(). This
-    // controller initializes ESP-NOW first (so the HMI's boot TARE is queued),
-    // therefore use a relative settling loop here instead. It also fills the
-    // moving-average dataset at least once before the first reading is used.
-    Serial.printf("Load cell: stabilizing %lu ms... ",
-                  (unsigned long)LOADCELL_STABILIZING_MS);
-
-    const int      needed  = loadCell.getSamplesInUse() + 2;   // + ignore-high/low
-    int            samples = 0;
-    uint32_t       started = millis();
-    const uint32_t hardStop = LOADCELL_STABILIZING_MS + 3000UL;
-
-    while ((millis() - started) < LOADCELL_STABILIZING_MS || samples < needed) {
-        if (loadCell.update()) {
+    while ((millis() - started) < durationMs || samples < needed) {
+        if (loadCellUpdateSafe()) {
             loadCellKg         = loadCell.getData();
             loadCellLastDataMs = millis();
             samples++;
@@ -183,13 +184,45 @@ void initLoadCell() {
         if ((millis() - started) > hardStop) break;   // no HX711 -> don't hang boot
         delay(1);
     }
-    Serial.println(F("done."));
+    return samples;
+}
+
+// --- Lifecycle ----------------------------------------------
+void initLoadCell() {
+    Serial.printf("Load cell: pins DOUT=%d SCK=%d\n",
+                  LOADCELL_DOUT_PIN, LOADCELL_SCK_PIN);
+
+    loadCell.begin();
+    loadCellRestoreFactor();
+
+    Serial.printf("Load cell: stabilizing %lu ms... ",
+                  (unsigned long)LOADCELL_STABILIZING_MS);
+
+    int samples = loadCellSettle(LOADCELL_STABILIZING_MS, 3000UL);
+    Serial.printf("done (%d samples).\n", samples);
+
+    // If the HX711 never pulled DOUT low, try one power cycle. This recovers
+    // the case where SCK was left HIGH by the bootloader/previous firmware and
+    // the HX711 latched into power-down mode.
+    if (loadCellLastDataMs == 0) {
+        Serial.printf("WARNING: HX711 not responding (DOUT=%d, signal timeout=%s).\n",
+                      digitalRead(LOADCELL_DOUT_PIN),
+                      loadCell.getSignalTimeoutFlag() ? "yes" : "no");
+        Serial.println(F("  Power-cycling the HX711 and retrying..."));
+        loadCell.powerDown();
+        delay(20);
+        loadCell.powerUp();
+        delay(100);
+        samples = loadCellSettle(1500UL, 2000UL);
+        Serial.printf("  retry: %d samples.\n", samples);
+    }
 
     if (loadCellLastDataMs == 0) {
         loadCellKg = 0.0f;
         loadCellLastPrintMs = millis();
-        Serial.println(F("WARNING: HX711 not responding! Check wiring (DOUT=33, SCK=32)."));
-        Serial.println(F("Load cell: weight will read 0 until the HX711 replies."));
+        Serial.println(F("WARNING: HX711 still not responding! Check wiring:"));
+        Serial.println(F("  HX711 DT  -> GPIO33, SCK -> GPIO32, VCC -> 3V3, GND -> GND."));
+        Serial.println(F("  Load cell: weight will read 0 until the HX711 replies."));
         return;
     }
 
@@ -198,14 +231,14 @@ void initLoadCell() {
     if (loadCell.getSPS() < 7.0f) {
         Serial.println(F("  WARNING: sampling rate too low - check wiring."));
     }
-    Serial.println(F("HX711 load cell ready (kg). Waiting for TARE command."));
+    Serial.println(F("HX711 load cell ready (kg)."));
 
     loadCellLastPrintMs = millis();
 }
 
 // Call from loop() as often as possible — one HX711_ADC conversion per call.
 bool updateLoadCell() {
-    if (loadCell.update()) {
+    if (loadCellUpdateSafe()) {
         loadCellKg         = loadCell.getData();
         loadCellLastDataMs = millis();
         return true;
@@ -231,7 +264,9 @@ float readLoadCell() {
     return kg;
 }
 
-// Zero the scale (call with nothing on it)
+// Zero the scale (call with nothing on it). Uses the non-blocking tare API so
+// every read goes through loadCellUpdateSafe() rather than the library's
+// internal blocking loop.
 void tareLoadCell() {
     if (!loadCellReady()) {
         Serial.println(F("HX711 not ready - tare aborted."));
@@ -239,17 +274,25 @@ void tareLoadCell() {
     }
 
     Serial.print(F("Taring... "));
-    loadCell.tare();                    // blocking, ~1-3 s at 10 SPS
+    loadCell.tareNoDelay();
 
-    if (loadCell.getTareTimeoutFlag()) {
-        Serial.println(F("TIMEOUT!"));
-        Serial.println(F("  Check that the HX711 is connected and powered."));
-        return;
+    const uint32_t start   = millis();
+    const uint32_t timeout = (uint32_t)loadCell.getSettlingTime() + 3000UL;
+
+    while (!loadCell.getTareStatus()) {
+        loadCellUpdateSafe();
+        if ((millis() - start) > timeout) {
+            Serial.println(F("TIMEOUT!"));
+            Serial.println(F("  Check that the HX711 is connected and powered."));
+            return;
+        }
+        delay(1);
     }
 
     loadCellKg         = loadCell.getData();
     loadCellLastDataMs = millis();
-    Serial.println(F("OK. Place known weight, then send CALIBRATE:<kg>."));
+    Serial.printf("OK. Offset = %ld. Place known weight, then send CALIBRATE:<kg>.\n",
+                  loadCell.getTareOffset());
 }
 
 // Fill the moving-average dataset with fresh conversions, but never hang if
@@ -259,7 +302,7 @@ static bool loadCellRefreshDataSet(uint32_t timeoutMs) {
     uint32_t start     = millis();
 
     while (remaining > 0) {
-        if (loadCell.update()) {
+        if (loadCellUpdateSafe()) {
             loadCellKg         = loadCell.getData();
             loadCellLastDataMs = millis();
             remaining--;
@@ -329,11 +372,19 @@ void loadCellPrintStatus() {
     Serial.println(F("--- LOAD CELL STATUS ---"));
     Serial.printf("HX711 ready       : %s\n", loadCellReady() ? "yes" : "no");
     Serial.printf("Calibration factor: %.6f\n", getCalibrationFactor());
+    Serial.printf("Tare offset       : %ld\n", loadCell.getTareOffset());
     Serial.printf("Sampling rate     : %.1f SPS\n", loadCell.getSPS());
     Serial.printf("Stream            : %s\n", loadCellStreamEnabled ? "ON" : "OFF");
     Serial.printf("Interval          : %lu ms\n", (unsigned long)loadCellPrintIntervalMs);
     if (loadCellReady()) {
-        Serial.printf("Weight            : %.3f kg\n", readLoadCell());
+        // getData() = (smoothed raw - tareOffset) / calFactor, so multiplying
+        // it back by the factor gives the signed raw count change. If weight
+        // reads 0 while this is non-zero, the factor sign is wrong or the
+        // platform was not tared.
+        float kgRaw = loadCell.getData();
+        Serial.printf("Raw counts        : %.0f\n", kgRaw * loadCell.getCalFactor());
+        Serial.printf("Weight (raw)      : %.3f kg\n", kgRaw);
+        Serial.printf("Weight (clamped)  : %.3f kg\n", readLoadCell());
     }
     Serial.println(F("------------------------"));
 }
