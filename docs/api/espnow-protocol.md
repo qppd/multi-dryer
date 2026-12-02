@@ -111,7 +111,7 @@ when the water-loss target is reached), any → `IDLE` via STOP.
 
 ## 5. Status Flags
 
-Bitmask in `EspNowStatusPacket.flags` — reflects the **real SSR output state**.
+Bitmask in `EspNowStatusPacket.flags` — reflects the **real SSR output state** plus sensor/start health bits.
 
 | Bit | Flag | Set when |
 |---|---|---|
@@ -120,6 +120,8 @@ Bitmask in `EspNowStatusPacket.flags` — reflects the **real SSR output state**
 | 0x04 | `FLAG_EXHAUST` | Exhaust SSR(s) energized |
 | 0x08 | `FLAG_PID` | PID is in AUTOMATIC mode |
 | 0x10 | `FLAG_SHT31` | SHT31 sensor reporting valid data |
+| 0x20 | `FLAG_LOADCELL_FAULT` | No usable weight sample (or an implausible jump); auto-complete is blocked |
+| 0x40 | `FLAG_START_BLOCKED` | The last `START_DRYING` was rejected (scale not ready, unstable, or under the minimum initial weight) |
 
 ---
 

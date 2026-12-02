@@ -89,11 +89,12 @@ crashing identifies the failing module.
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `WARNING: HX711 not responding!` | Wiring / power / DOUT floating | Check DOUT=33, SCK=32, VCC, GND; HX711 must be powered before the ready timeout can pass |
-| Weight reads 0.000 always | Sensor not ready → `readLoadCell()` returns 0 | Check wiring; watch for the transition-only "not ready" print |
+| Weight reads 0.000 always | Sensor not ready → display read returns 0; the state machine holds the last valid sample and raises `FLAG_LOADCELL_FAULT` after 5 s | Check wiring; watch for the "no conversions — power-cycling HX711" print |
 | Weight is negative | Noise clamp or wrong factor sign | `readLoadCell()` clamps negatives to 0; re-calibrate |
 | TARE/CALIBRATE "ignored" | **Session active** — commands gated to IDLE | Press STOP, then TARE/CALIBRATE |
 | Water loss corrupt after reboot mid-drying | A TARE ran during the session (destroyed reference) | Shouldn't happen (gated); if it did, the firmware was older or NVS was cleared |
 | Weight jumps with the heater on | AC noise coupling into the HX711 | Keep load cell leads twisted & away from AC; add 100 nF on HX711 VCC |
+| **Water loss hits 100 % and DRYING COMPLETE after minutes** | A missing/negative HX711 sample used to be read as 0 kg, which the loss formula turned into 100 %. Current firmware holds the last valid weight, rejects jumps > 5 %/tick, requires the target to hold for 10 s, and needs 5 min runtime before auto-complete. If it still reports a fault, check the HX711 supply/wiring and that the product was not on the scale during the boot TARE. | A `FLAG_LOADCELL_FAULT`/`SCALE FAULT` alert means auto-complete is intentionally blocked. Fix the scale, STOP, then START a fresh session. |
 
 Full procedure: [`calibration-guide.md`](calibration-guide.md).
 
@@ -146,5 +147,5 @@ Before reporting an issue, capture:
 
 **Status packet quick decode** (from the diagnostics screen or serial):
 - `state`: 0 IDLE · 1 DRYING · 2 COMPLETE · 3 PAUSED
-- `flags`: 0x01 heater · 0x02 fan · 0x04 exhaust · 0x08 PID · 0x10 SHT31
+- `flags`: 0x01 heater · 0x02 fan · 0x04 exhaust · 0x08 PID · 0x10 SHT31 · 0x20 load-cell fault · 0x40 START blocked
 - `estimatedEDT = 0` → still estimating, not an error.
