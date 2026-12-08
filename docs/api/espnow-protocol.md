@@ -5,8 +5,9 @@ low-latency link built into the ESP32. There is **no wired connection** (no UART
 no I2C) between the controller and the HMI.
 
 - **Shared header:** `espnow_protocol.h` — **byte-identical** in
-  `src/MultiDryerController/` and `src/MultiDryerHMI/`. Keep both copies in sync
-  when changing the protocol.
+  `src/latest/new/MultiDryerController/MultiDryerController/` and
+  `src/latest/new/MultiDryerHMI/`. Keep both copies in sync when changing the
+  protocol.
 - **Wi-Fi channel:** `ESPNOW_WIFI_CHANNEL` = 1 on both sides.
 - **Mode:** both boards run `WiFi.mode(WIFI_STA)` (no network connection needed).
 
@@ -24,12 +25,16 @@ bytes. A receiver drops any packet whose type or checksum doesn't validate.
 
 | Packet | Direction | Size | ID |
 |---|---|---|---|
-| `EspNowStatusPacket` | Controller → HMI | **38 bytes** | `0x01` |
+| `EspNowStatusPacket` | Controller → HMI | **46 bytes** | `0x01` |
 | `EspNowCmdPacket` | HMI → Controller | **7 bytes** | `0x02` |
+
+> **Compatibility:** both structs are fixed-size. Firmware older than the RH
+> fallback release expects 38-byte status packets and will reject the 46-byte
+> version — re-flash **both** boards together.
 
 ---
 
-## 2. EspNowStatusPacket — Controller → HMI (38 bytes)
+## 2. EspNowStatusPacket — Controller → HMI (46 bytes)
 
 Broadcast at **1 Hz** while the controller is running, and on demand after
 `CMD_STATUS_REQUEST` / `CMD_SENSOR_TEST`. This is the HMI's only source of truth
@@ -43,17 +48,48 @@ for the machine state.
 | `temperature` | float | 4 | Chamber temperature, °C (SHT31) |
 | `humidity` | float | 4 | Humidity, % (SHT31) |
 | `weight` | float | 4 | Current product weight, kg (HX711, 1 Hz cache) |
-| `waterLoss` | float | 4 | Water lost so far, % of initial weight |
+| `waterLoss` | float | 4 | Water lost so far, % of initial weight. **Actual load-cell value; frozen at the last trustworthy sample during RH fallback.** |
 | `setpoint` | float | 4 | Target temperature, °C |
 | `waterLossTarget` | float | 4 | Auto-complete target, % (0 = disabled) |
 | `pidOutput` | float | 4 | PID output, 0–5000 |
 | `runtimeSeconds` | uint16_t | 2 | Drying runtime (pauses excluded), s — wraps ~18 h |
-| `estimatedEDT` | uint32_t | 4 | Estimated time to completion, s (0 = unknown) |
-| `checksum` | uint8_t | 1 | XOR of bytes [0..36] |
+| `estimatedEDT` | uint32_t | 4 | Estimated time to completion, s (0 = unknown). RH-fallback EDT refreshes only every 10 min. |
+| `calcMode` | uint8_t | 1 | `CALC_MODE_*` — which source produced the loss/EDT values |
+| `rhStatus` | uint8_t | 1 | `RH_STATUS_*` — RH trend phase (meaningful only in fallback) |
+| `loadCellZeroStreak` | uint8_t | 1 | Consecutive `0.00 kg` readings (0–255); fallback triggers at **5** |
+| `rhWaterLoss` | float | 4 | **RH-ESTIMATED** water loss, % — never an actual measurement |
+| `rhProgress` | uint8_t | 1 | **RH-ESTIMATED** drying progress, 0–100 % |
+| `checksum` | uint8_t | 1 | XOR of bytes [0..44] |
 
-> `runtimeSeconds` and `estimatedEDT` are authoritative from the controller's
-> state machine (`DRYER_STATE.h`) — the HMI must display them as-is, not
-> recompute from its own clock.
+> `runtimeSeconds`, `estimatedEDT`, `calcMode`, `rhWaterLoss` and `rhProgress`
+> are authoritative from the controller's state machine (`DRYER_STATE.h`) — the
+> HMI must display them as-is, not recompute them from its own clock.
+>
+> **`waterLoss` vs `rhWaterLoss`:** `waterLoss` is the real load-cell result and
+> is held at its last good value when the scale fails. `rhWaterLoss` is a trend
+> estimate derived from chamber humidity and is only meaningful when
+> `FLAG_RH_FALLBACK` is set. The HMI marks it with a leading `~` and never
+> presents it as a measurement.
+
+### 2.1 Calculation mode (`calcMode`)
+
+| Value | Mode | Meaning |
+|---|---|---|
+| 0 | `CALC_MODE_LOADCELL` | Water loss and EDT come from the HX711 load cell |
+| 1 | `CALC_MODE_RH_FALLBACK` | Load cell failed; water loss/progress/EDT are RH-based **estimates** |
+
+### 2.2 RH fallback status (`rhStatus`)
+
+| Value | Status | Meaning |
+|---|---|---|
+| 0 | `RH_STATUS_UNKNOWN` | No valid RH sample yet (values held, nothing invented) |
+| 1 | `RH_STATUS_HEATING` | Estimator warming up / moisture release still rising |
+| 2 | `RH_STATUS_DRYING` | Moisture release high, drying in progress |
+| 3 | `RH_STATUS_PLATEAU` | Moisture release falling (late stage) |
+| 4 | `RH_STATUS_DRY` | Moisture release flattened out (dry) |
+
+Method, trigger conditions and recovery logic:
+[`../guides/rh-fallback.md`](../guides/rh-fallback.md).
 
 ---
 
@@ -71,7 +107,7 @@ for the machine state.
 | ID | Command | Value | Effect on controller |
 |---|---|---|---|
 | 0x01 | `CMD_SET_TEMPERATURE` | target °C | Sets the PID setpoint; persists to NVS |
-| 0x02 | `CMD_START_DRYING` | — | Starts a fresh drying session (captures initial weight, PID on) |
+| 0x02 | `CMD_START_DRYING` | — | Starts a fresh drying session (captures initial weight, PID on). If no usable weight/only `0.00 kg` is available, starts in **RH fallback** with no weight reference (PID on, auto-complete disabled). |
 | 0x03 | `CMD_STOP_DRYING` | — | Ends the session (all SSRs off, session cleared) |
 | 0x04 | `CMD_PAUSE_DRYING` | — | Pauses: all SSRs off, session saved (resumable) |
 | 0x05 | `CMD_RESUME_DRYING` | — | Resumes a paused session (PID back on) |
@@ -121,7 +157,8 @@ Bitmask in `EspNowStatusPacket.flags` — reflects the **real SSR output state**
 | 0x08 | `FLAG_PID` | PID is in AUTOMATIC mode |
 | 0x10 | `FLAG_SHT31` | SHT31 sensor reporting valid data |
 | 0x20 | `FLAG_LOADCELL_FAULT` | No usable weight sample (or an implausible jump); auto-complete is blocked |
-| 0x40 | `FLAG_START_BLOCKED` | The last `START_DRYING` was rejected (scale not ready, unstable, or under the minimum initial weight) |
+| 0x40 | `FLAG_START_BLOCKED` | The last `START_DRYING` was rejected (unstable reading or under the minimum initial weight) |
+| 0x80 | `FLAG_RH_FALLBACK` | Load cell failed; RH-based estimates are the active source (`calcMode = 1`) |
 
 ---
 
@@ -144,10 +181,10 @@ Bitmask in `EspNowStatusPacket.flags` — reflects the **real SSR output state**
 
 1. Boot the controller → copy the line
    `[ESP-NOW] Controller MAC (copy to HMI CONTROLLER_PEER_MAC): XX:XX:XX:XX:XX:XX`.
-2. Paste it into `CONTROLLER_PEER_MAC` in `src/MultiDryerHMI/serial_protocol.cpp`, re-flash the HMI.
+2. Paste it into `CONTROLLER_PEER_MAC` in `src/latest/new/MultiDryerHMI/serial_protocol.cpp`, re-flash the HMI.
 3. Boot the HMI → copy `[HMI] HMI MAC (paste into controller HMI_PEER_MAC): XX:XX:XX:XX:XX:XX`
    (the same address is also printed early as `[HMI] MAC (factory)`).
-4. Paste it into `HMI_PEER_MAC` in `src/MultiDryerController/espnow_link.h`, re-flash the controller.
+4. Paste it into `HMI_PEER_MAC` in `src/latest/new/MultiDryerController/MultiDryerController/espnow_link.h`, re-flash the controller.
 
 Expected serial output when paired:
 

@@ -40,7 +40,7 @@ ground loops in the mains enclosure).
 
 ## 2. Controller Architecture
 
-Modules in `src/MultiDryerController/`, roughly in init order:
+Modules in `src/latest/new/MultiDryerController/MultiDryerController/`, roughly in init order:
 
 | Module | Responsibility |
 |---|---|
@@ -49,7 +49,8 @@ Modules in `src/MultiDryerController/`, roughly in init order:
 | `SHT31_CONFIG.h` | SHT31/SHT30 driver via **Adafruit_SHT31** (I2C @100 kHz, 2 s poll, 0x44/0x45 auto-detect, re-probe after 3 fails) → `getTemperature()` / `getHumidity()` |
 | `LOADCELL_CONFIG.h` | HX711 driver: kg reads, TARE/CALIBRATE, factor in NVS |
 | `PID_CONFIG.h` | PID_v1 temperature control + **vent safety guard** |
-| `DRYER_STATE.h` | State machine, water-loss math, runtime/EDT, NVS session & config persistence |
+| `DRYER_STATE.h` | State machine, water-loss math, runtime/EDT, load-cell fault detection, RH fallback entry/recovery, NVS session & config persistence |
+| `RH_ESTIMATOR.h` | RH-only estimator: absolute humidity, baseline/excess, progress, estimated water loss and 10-minute EDT (monitoring only) |
 | `espnow_link.h` | ESP-NOW: 1 Hz status broadcast, 8-slot command ring buffer |
 | `espnow_protocol.h` | Shared packet protocol (byte-identical copy) |
 
@@ -60,6 +61,7 @@ SHT31 ──► temperature/humidity ─┐
                                 ├─► PID (PID_CONFIG) ─► SSRs (heat/vent)
 HX711 ──► weight (1 Hz cache) ─┤        ▲ setpoint
                                 └─► DRYER_STATE (state machine, water loss)
+                                        │  └─ load-cell fault ─► RH_ESTIMATOR (monitoring only)
                                         │
 espnow_link ◄── status packet (1 Hz) ───┘   commands ──► state machine / PID / manual
 ```
@@ -77,12 +79,16 @@ espnow_link ◄── status packet (1 Hz) ───┘   commands ──► sta
    TARE can't destroy a restored session's zero reference.
 5. **Hardware thermal cutoff** — thermal fuse/limit switch in series with the
    PTC heater branch (outside firmware).
+6. **RH fallback is monitoring-only** — a failed or stuck load cell switches
+   progress/EDT/loss to humidity estimates, but heater/fan interlocks are
+   unchanged and auto-complete is disabled on estimated data. See
+   [`guides/rh-fallback.md`](guides/rh-fallback.md).
 
 ---
 
 ## 3. HMI Architecture
 
-Modules in `src/MultiDryerHMI/`:
+Modules in `src/latest/new/MultiDryerHMI/`:
 
 | Module | Responsibility |
 |---|---|
@@ -109,7 +115,8 @@ ESP-NOW command ◄── button callbacks ◄── optimistic state ── tou
 
 - **Transport:** ESP-NOW over Wi-Fi STA, channel 1, no network connection.
 - **Packets:** packed binary structs + XOR checksum (see `espnow_protocol.h`).
-  - `EspNowStatusPacket` (38 B) — controller → HMI, 1 Hz.
+  - `EspNowStatusPacket` (46 B) — controller → HMI, 1 Hz; carries `calcMode`,
+    `rhStatus`, zero-streak and RH-estimated loss/progress for fallback display.
   - `EspNowCmdPacket` (7 B) — HMI → controller, on demand.
 - **Reliability:** status is periodic (a missed packet self-heals); commands are
   queued in an 8-slot ring buffer so bursts are never dropped while the loop is

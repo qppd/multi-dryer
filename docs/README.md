@@ -18,6 +18,7 @@ Central index of all project documentation.
 | Flow charts | [`diagrams/flow-chart.md`](diagrams/flow-chart.md) | ✅ complete |
 | Safety & thermal design | [`guides/safety-and-thermal.md`](guides/safety-and-thermal.md) | ✅ complete |
 | HMI user guide | [`guides/hmi-user-guide.md`](guides/hmi-user-guide.md) | ✅ complete |
+| RH fallback (load-cell failure) | [`guides/rh-fallback.md`](guides/rh-fallback.md) | ✅ complete (reference-model tests in `tests/rh_fallback_sim.py`) |
 
 > Written pin-by-pin plan, planning notes, and reference projects live in
 > `references/` (local, git-ignored) — notably
@@ -38,6 +39,7 @@ Docs that should exist before / during hardware bring-up, in priority order:
 | 7 | **Safety & thermal design** | SSR strategy, fuses, thermal cutoff, SHT31 vent guard, live-wiring rules | ✅ [`guides/safety-and-thermal.md`](guides/safety-and-thermal.md) |
 | 8 | **BOM / procurement** | Parts list with specs & quantities for ordering | ✅ [`guides/bom.md`](guides/bom.md) |
 | 9 | **Test plan** | Unit/bench tests for the state machine & protocol helpers, HMI screen checks | ✅ [`guides/test-plan.md`](guides/test-plan.md) |
+| 10 | **RH fallback guide** | Load-cell failure detection, RH estimates, recovery, safety and tests | ✅ [`guides/rh-fallback.md`](guides/rh-fallback.md) |
 
 ## Conventions
 

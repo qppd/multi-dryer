@@ -6,11 +6,14 @@ and **HMI screen checks**. Hardware bring-up is covered separately by
 [`bring-up-checklist.md`](bring-up-checklist.md) — this plan is the software layer
 that runs *before and alongside* it.
 
-> **Current state:** no test harness is committed yet — this plan is the spec for
-> one. The state machine and protocol headers are written to be host-compilable
-> with small stubs (same technique the headless screenshot renderer uses locally
-> in `sim/`). Build the harness, fill the tables below, and run after every change
-> to `espnow_protocol.h`, `DRYER_STATE.h`, or `espnow_link.h`.
+> **Current state:** a dependency-free Python reference model is included at
+> [`../../tests/rh_fallback_sim.py`](../../tests/rh_fallback_sim.py) — it covers
+> the RH estimator math and fallback transitions with synthetic curves. It is
+> **not** a firmware execution harness. A native C++ host harness (with `Serial`,
+> `millis()`, `Preferences`, and scale stubs) is still the spec for the rest of
+> this plan, using the same technique as the headless screenshot renderer in
+> `sim/`. Run the Python model after every change to `RH_ESTIMATOR.h` /
+> `DRYER_STATE.h`, and build both firmware targets after any protocol change.
 
 ---
 
@@ -32,7 +35,7 @@ at your peril: struct sizes mismatch and every packet is rejected).
 
 | ID | Test | Procedure | Expected |
 |---|---|---|---|
-| P1 | Struct sizes | `sizeof(EspNowStatusPacket)` / `sizeof(EspNowCmdPacket)` | **38** / **7** (packed, no padding) |
+| P1 | Struct sizes | `sizeof(EspNowStatusPacket)` / `sizeof(EspNowCmdPacket)` | **46** / **7** (packed, no padding) |
 | P2 | Checksum vector | XOR a known byte array, compare to hand-computed value | Matches |
 | P3 | Valid status packet | Fill all fields, set `checksum = espnowStatusChecksum()`, call `espnowStatusValid()` | `true` |
 | P4 | Corrupted payload | Flip one byte mid-packet (not checksum), recompute nothing | `false` |
@@ -93,6 +96,30 @@ logger. Drive `updateDrying()` at 1 Hz by advancing the clock.
 | N5 | Config persist scope | `persistDryerConfig()` then inspect keys | Writes only `magic`/`wlTgt`/`setpt` — **never** `state`/`initW`/`runMs`/`hxoff` |
 | N6 | Complete clears session | Auto-complete then inspect marker | `state` marker = IDLE (no resurrection on next boot) |
 | N7 | Save cadence | Drying > 30 s, `_lastSaveMs` throttle | Session re-saved every ~30 s, not every tick |
+| N8 | Fallback save/restore | Save mid-fallback, reboot | `rhFb`/`rhProg`/`rhWl`/`edt` restored; `calcMode = RH_FALLBACK`; no load-cell reference required |
+| N9 | Magic bump | Load a 0xD3 (pre-fallback) record | Discarded once (current magic 0xD4) |
+
+### 3.5 RH fallback (`RH_ESTIMATOR.h` + `DRYER_STATE.h`)
+
+Reference model: `python tests/rh_fallback_sim.py` (28 checks). Unit tests below
+describe the same rules at the C++ level.
+
+| ID | Test | Procedure | Expected |
+|---|---|---|---|
+| RH1 | Zero-streak trigger | Four `0.00 kg` ticks, then a fifth | No fallback on the 4th; fallback on the **5th**, exactly once |
+| RH2 | Missing-sample trigger | Feed 5 missing/invalid samples | `FLAG_LOADCELL_FAULT` + `FLAG_RH_FALLBACK`, water-loss update blocked |
+| RH3 | Seed continuity | Fail at loss 18 % with target 60 % | RH progress starts at **30 %**, not 0 |
+| RH4 | Monotonic progress | Fluctuating RH around the peak | `rhProgress` never decreases |
+| RH5 | Estimate scale | Target 60 % vs target 0 | `rhWaterLoss = progress/100*60` or `progress/100*100` (no divide-by-zero) |
+| RH6 | EDT cadence | Run fallback for 25 min | `estimatedEDT` changes only at the 10-minute marks; held in between |
+| RH7 | EDT preservation | Fail the scale shortly before an RH refresh | Last load-cell EDT remains displayed until the first RH EDT |
+| RH8 | Recovery count | 9 valid non-zero samples, then a 10th | No recovery at 9; recovery at **10**, water loss re-anchored |
+| RH9 | Re-anchor | Fallback start with `initW = 0`, then valid weight | `initW` becomes the recovered weight, water loss = 0 |
+| RH10 | Invalid RH | SHT31 invalid / NaN during fallback | `rhStatus = UNKNOWN`, last values held, no NaN/Inf |
+| RH11 | No auto-complete | Hold RH progress ≥ 100 % for 60 s | Session stays `DRYING`; no COMPLETE |
+| RH12 | Start in fallback | START with all samples `0.00 kg` | Session starts `DRYING`, `calcMode = RH_FALLBACK`, `initW = 0`, PID on |
+| RH13 | Healthy path unchanged | Normal load cell session | `calcMode = LOADCELL`; RH runs in shadow only; water loss/EDT unchanged |
+| RH14 | Persist mid-fallback | Save/restore during fallback | `FLAG_RH_FALLBACK` and estimates resume after reboot |
 
 ---
 
@@ -124,12 +151,13 @@ diff the outputs against the committed previews.
 | ID | Screen | Check |
 |---|---|---|
 | H1 | Boot | "Multi-Purpose Dryer" title + subtitle render |
-| H2 | Dashboard (idle & drying) | Live values, gauge needle, START/STOP/SET TEMP/HOW TO USE buttons |
+| H2 | Dashboard (idle & drying) | Live values, gauge needle, START/STOP/SET TEMP/HOW TO USE buttons; `LOADCELL` / `RH FALLBACK` mode badge; progress appended to state (`DRYING 42%`) |
 | H3 | Control | Preset row from saved list, Custom, **+ Add** opens manager |
 | H4 | Preset manager | Add (name + temp + water-loss), list with delete; keyboard hidden until the name field is tapped, hides on ✓/✗/backdrop; title-bar **X** closes |
 | H5 | Analytics | Value header sits above the chart (no overlap); charts draw curves with data |
-| H6 | Diagnostics | Sensor status + I2C + system info cards, RUN SENSOR TEST, TARE/CALIBRATE; no power/version rows |
+| H6 | Diagnostics | Sensor status + I2C + system info cards, RUN SENSOR TEST, TARE/CALIBRATE; Calc Mode / Dry Progress / RH Water Loss / Zero Streak rows; no power/version rows |
 | H7 | HOW TO USE | Opens from dashboard, 10 step cards, back arrow returns |
+| H8 | RH fallback display | Force fallback: water loss shows `~xx.x%` in yellow, EDT shows `EDT~`, weight shows `FAULT`, diagnostics shows `RH FALLBACK` + RH status |
 
 ### 5.2 On-device (at bring-up, after `bring-up-checklist.md` §2.4 pairing)
 
@@ -139,6 +167,10 @@ diff the outputs against the committed previews.
 - Optimistic UI: button press gives instant feedback; the 1 Hz status packet
   corrects it within a second.
 - Completion popup appears when the controller auto-completes.
+- **RH fallback:** unplug the HX711 mid-session → after ~5 s the dashboard shows
+  `RH FALLBACK`, `~xx.x%`, `EDT~`, weight `FAULT`; heater/fans keep running; no
+  completion popup. Reconnect after ~10 s → mode returns to `LOADCELL`. See
+  [`rh-fallback.md`](rh-fallback.md) §8.3.
 
 ---
 

@@ -4,7 +4,7 @@ How to use the touchscreen HMI (ESP32-S3 + 7″ display, LVGL). The HMI is the
 **face** of the Multi Dryer — the controller makes all control decisions; the
 HMI sends commands over ESP-NOW and displays what the controller reports.
 
-> Implementation: [`src/MultiDryerHMI/`](../../src/MultiDryerHMI/) ·
+> Implementation: [`src/latest/new/MultiDryerHMI/`](../../src/latest/new/MultiDryerHMI/) ·
 > Protocol: [`../api/espnow-protocol.md`](../api/espnow-protocol.md)
 
 ---
@@ -40,14 +40,33 @@ Live overview, refreshed from the 1 Hz status packet (UI redraw every ~2 s):
 
 | Area | Shows |
 |---|---|
-| State badge | **IDLE / DRYING / PAUSED / COMPLETE** |
+| State badge | **IDLE / DRYING / PAUSED / COMPLETE**; drying states append progress (e.g. `DRYING 42%`) |
+| Calc-mode badge | **LOADCELL** (normal) or **RH FALLBACK** (estimated — see §2.1) |
 | Temperature | Big current reading + **Target: XX °C** |
 | Humidity | Current %RH |
-| Weight | Current product weight (kg) |
-| Water Loss | Progress bar + % |
+| Weight | Current product weight (kg); `FAULT` in RH fallback |
+| Water Loss | Progress bar + %; `~xx.x%` in warning yellow when estimated |
 | Relays | Heater / Fan / Exhaust indicator lights (real SSR state) |
 | Elapsed | Runtime (controller-authoritative, pause-aware) |
-| EDT | Estimated time to completion (`---` while estimating) |
+| EDT | Estimated time to completion (`---` while estimating); `EDT~:` in RH fallback |
+
+### 2.1 RH fallback mode
+
+If the load cell stops responding or reports `0.00 kg` for 5 consecutive
+readings, the controller keeps drying safely and derives progress, water loss
+and EDT from the chamber humidity trend. The dashboard switches to the yellow
+**RH FALLBACK** badge:
+
+- Water loss and EDT are prefixed with `~` to mark them as **estimates**.
+- The weight card reads `FAULT`; it never shows a fabricated weight.
+- EDT is refreshed at most once every **10 minutes**, so it will not flicker.
+- Heater, fans and safety limits are unchanged. **Auto-complete is disabled**
+  in fallback — the session does not end by itself; press **STOP** when done.
+- Recovery needs 10 consecutive valid load-cell readings; the badge then
+  returns to **LOADCELL** and normal auto-complete resumes.
+
+> Full method, thresholds and recovery rules:
+> [`rh-fallback.md`](rh-fallback.md).
 
 ### Bottom-bar buttons (state-driven)
 
@@ -146,6 +165,10 @@ cross-reboot history storage yet).
 Live status:
 - **Sensor Status** — SHT31 temperature + humidity with an OK/error dot, load
   cell weight/status, PID state, and the **⟳ RUN SENSOR TEST** button.
+- **Drying calculation rows** — **Calc Mode** (`LOADCELL` / `RH FALLBACK`),
+  **Dry Progress** (weight-based, or `~…% (status)` when estimated),
+  **RH Water Loss** (`--` when healthy, `~…% (est)` otherwise) and
+  **Zero Streak** (consecutive `0.00 kg` readings, red at 5).
 - **I2C Devices** — SHT31 detected / not detected.
 - **System Info** — Controller Link, Last Update, HMI Uptime, Free Heap.
 
@@ -183,7 +206,11 @@ unload/store → clean & maintain.
 | Popup | Trigger | Buttons |
 |---|---|---|
 | ⚠️ Warning | Sensor loss / abnormal state (e.g. SHT31 absent) | **ACKNOWLEDGE** |
+| ⚠️ RH FALLBACK ACTIVE | Load cell lost / stuck at `0.00 kg`; estimates in use, auto-complete disabled | **ACKNOWLEDGE** |
 | 🎉 DRYING COMPLETE | Controller reaches COMPLETE while HMI is running | **OK** (shows water loss % + total time) |
+
+> The RH fallback alert repeats at a reduced frequency so it does not block the
+> screen while the session continues. See [`rh-fallback.md`](rh-fallback.md).
 
 ---
 
@@ -225,3 +252,6 @@ unload/store → clean & maintain.
   **Custom** is a mode, not a saved preset.
 - **Elapsed/EDT** come from the controller — if the HMI reboots mid-session, the
   numbers are correct again within 1 s (no local clock guessing).
+- **RH fallback estimates** (`~` values) are derived from chamber humidity, not
+  from the scale. They are intentionally never used for auto-complete; see
+  [`rh-fallback.md`](rh-fallback.md).
