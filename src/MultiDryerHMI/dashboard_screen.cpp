@@ -7,6 +7,7 @@
 #include "dryer_data.h"
 #include "screen_manager.h"
 #include "serial_protocol.h"
+#include "espnow_protocol.h"
 #include "alert_popup.h"
 #include "ui_optimistic_state.h"
 
@@ -24,6 +25,7 @@ static lv_obj_t* heaterIndicator = NULL;
 static lv_obj_t* fanIndicator = NULL;
 static lv_obj_t* exhaustIndicator = NULL;
 static lv_obj_t* stateLabel = NULL;
+static lv_obj_t* modeLabel = NULL;
 static lv_obj_t* connIcon = NULL;
 static lv_obj_t* elapsedLabel = NULL;
 static lv_obj_t* edtLabel = NULL;
@@ -196,6 +198,12 @@ lv_obj_t* createDashboardScreen() {
     lv_label_set_text(stateLabel, "IDLE");
     lv_obj_set_style_text_font(stateLabel, FONT_NORMAL, 0);
     lv_obj_set_style_text_color(stateLabel, COLOR_IDLE, 0);
+
+    // Calculation-source badge: LOADCELL (real weight) vs RH FALLBACK (estimate)
+    modeLabel = lv_label_create(topBar);
+    lv_label_set_text(modeLabel, "LOADCELL");
+    lv_obj_set_style_text_font(modeLabel, FONT_SMALL, 0);
+    lv_obj_set_style_text_color(modeLabel, COLOR_SUCCESS, 0);
 
     // ==================== CONTENT AREA ====================
     lv_obj_t* content = lv_obj_create(scr);
@@ -411,27 +419,56 @@ void updateDashboardScreen() {
 
     // Weight
     if (lv_obj_is_valid(weightValueLabel)) {
-        { char _b[12]; snprintf(_b, sizeof(_b), "%.1f kg", dryerData.weight); lv_label_set_text(weightValueLabel, _b); }
+        if (dryerData.loadCellFault) {
+            lv_label_set_text(weightValueLabel, "FAULT");
+        } else {
+            char _b[12]; snprintf(_b, sizeof(_b), "%.1f kg", dryerData.weight);
+            lv_label_set_text(weightValueLabel, _b);
+        }
     }
 
-// Water loss (controller-authoritative)
-    if (lv_obj_is_valid(waterLossLabel)) {
-        float wl = dryerData.waterLoss;
+    // Water loss (controller-authoritative). In RH fallback the load cell value
+    // is frozen / unavailable, so show the clearly-marked RH ESTIMATE instead.
+    bool rhEstimate = dryerData.rhFallback;
+    bool rhValid    = dryerData.rhStatus != RH_STATUS_UNKNOWN;
 
-        if (wl >= 0.01f) {
-            { char _b[12]; snprintf(_b, sizeof(_b), "%.1f%%", wl); lv_label_set_text(waterLossLabel, _b); }
+    if (lv_obj_is_valid(waterLossLabel)) {
+        if (rhEstimate) {
+            if (rhValid) {
+                char _b[14];
+                snprintf(_b, sizeof(_b), "~%.1f%%", dryerData.rhWaterLoss);
+                lv_label_set_text(waterLossLabel, _b);
+            } else {
+                lv_label_set_text(waterLossLabel, "~--%");
+            }
+            lv_obj_set_style_text_color(waterLossLabel, COLOR_WARNING, 0);
         } else {
-            lv_label_set_text(waterLossLabel, "--%");
+            float wl = dryerData.waterLoss;
+            lv_obj_set_style_text_color(waterLossLabel, COLOR_TEXT_PRIMARY, 0);
+            if (dryerData.loadCellFault) {
+                lv_label_set_text(waterLossLabel, "--%");
+            } else if (wl >= 0.01f) {
+                char _b[12]; snprintf(_b, sizeof(_b), "%.1f%%", wl);
+                lv_label_set_text(waterLossLabel, _b);
+            } else {
+                lv_label_set_text(waterLossLabel, "--%");
+            }
         }
     }
     if (lv_obj_is_valid(waterLossBar)) {
-        int wlVal = (int)dryerData.waterLoss;
+        float shownWl = rhEstimate ? dryerData.rhWaterLoss : dryerData.waterLoss;
+        int wlVal = (rhEstimate && !rhValid) ? 0 : (int)shownWl;
         if (wlVal < 0) wlVal = 0;
         if (wlVal > 100) wlVal = 100;
         lv_bar_set_value(waterLossBar, wlVal, LV_ANIM_ON);
 
-        // Color the water loss bar based on progress
-        if (dryerData.waterLoss >= dryerData.targetWaterLoss) {
+        // Colour the bar: yellow for an RH estimate, red for a scale fault,
+        // green at target, idle otherwise.
+        if (rhEstimate) {
+            lv_obj_set_style_bg_color(waterLossBar, COLOR_WARNING, LV_PART_INDICATOR);
+        } else if (dryerData.loadCellFault) {
+            lv_obj_set_style_bg_color(waterLossBar, COLOR_DANGER, LV_PART_INDICATOR);
+        } else if (dryerData.waterLoss >= dryerData.targetWaterLoss) {
             lv_obj_set_style_bg_color(waterLossBar, COLOR_SUCCESS, LV_PART_INDICATOR);
         } else {
             lv_obj_set_style_bg_color(waterLossBar, COLOR_IDLE, LV_PART_INDICATOR);
@@ -452,7 +489,8 @@ void updateDashboardScreen() {
         updateIndicator(exhaustIndicator, dryerData.exhaustOn);
     }
 
-    // System state
+    // System state + drying progress. Progress comes from the load cell in
+    // LOADCELL mode and from the RH estimator in fallback mode.
     if (lv_obj_is_valid(stateLabel)) {
         const char* stateText;
         switch (effectiveState) {
@@ -462,8 +500,36 @@ void updateDashboardScreen() {
             case STATE_PAUSED:   stateText = "PAUSED"; break;
             default:             stateText = "IDLE"; break;
         }
-        lv_label_set_text(stateLabel, stateText);
+
+        int progressPct;
+        if (dryerData.rhFallback) {
+            progressPct = (int)dryerData.rhProgress;
+        } else if (dryerData.targetWaterLoss > 0.01f) {
+            progressPct = (int)((dryerData.waterLoss / dryerData.targetWaterLoss) * 100.0f);
+        } else {
+            progressPct = (int)dryerData.waterLoss;
+        }
+        if (progressPct < 0) progressPct = 0;
+        if (progressPct > 100) progressPct = 100;
+
+        if (effectiveState == STATE_DRYING || effectiveState == STATE_PAUSED) {
+            lv_label_set_text_fmt(stateLabel, "%s %d%%", stateText, progressPct);
+        } else {
+            lv_label_set_text(stateLabel, stateText);
+        }
         lv_obj_set_style_text_color(stateLabel, getStateColor(effectiveState), 0);
+    }
+
+    // Calculation-source badge — tells the operator whether the numbers are
+    // real load-cell measurements or RH-based estimates.
+    if (lv_obj_is_valid(modeLabel)) {
+        if (dryerData.rhFallback) {
+            lv_label_set_text(modeLabel, "RH FALLBACK");
+            lv_obj_set_style_text_color(modeLabel, COLOR_WARNING, 0);
+        } else {
+            lv_label_set_text(modeLabel, "LOADCELL");
+            lv_obj_set_style_text_color(modeLabel, COLOR_SUCCESS, 0);
+        }
     }
 
     // ---- START/STOP Button Visibility based on state (or optimistic action) ----
@@ -512,13 +578,16 @@ case STATE_IDLE:
     // ---- Estimated Drying Time (EDT) ----
     if (lv_obj_is_valid(edtLabel)) {
         if (dryerData.systemState == STATE_DRYING) {
+            const char* edtTag = dryerData.rhFallback ? "EDT~" : "EDT";
             if (dryerData.estimatedEDT == 0 || dryerData.estimatedEDT == 0xFFFFFFFF) {
-                lv_label_set_text(edtLabel, "EDT: ---");
+                lv_label_set_text_fmt(edtLabel, "%s: ---", edtTag);
             } else {
                 uint32_t h = dryerData.estimatedEDT / 3600;
                 uint32_t m = (dryerData.estimatedEDT % 3600) / 60;
-                lv_label_set_text_fmt(edtLabel, "EDT: %luH %02luM", h, m);
+                lv_label_set_text_fmt(edtLabel, "%s: %luH %02luM", edtTag, h, m);
             }
+            lv_obj_set_style_text_color(edtLabel,
+                dryerData.rhFallback ? COLOR_WARNING : COLOR_TEXT_SECONDARY, 0);
         } else {
             lv_label_set_text(edtLabel, "");
         }

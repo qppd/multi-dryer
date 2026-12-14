@@ -1,4 +1,4 @@
-﻿// manual_operation_screen.cpp
+// manual_operation_screen.cpp
 // Fish Dryer V2 HMI - Step-by-step operating instructions
 // Provides a visual quick-reference guide for operating the fish dryer machine.
 

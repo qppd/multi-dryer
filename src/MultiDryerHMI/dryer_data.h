@@ -55,6 +55,16 @@ struct DryerData {
     float heaterPower;
     float batteryVoltage;
     bool sht31Detected;
+    bool loadCellFault;   // controller reports no usable weight
+    bool startBlocked;    // last START_DRYING was rejected by the controller
+
+    // Calculation source / RH fallback (controller-authoritative)
+    bool rhFallback;            // true = load cell failed, RH estimates active
+    uint8_t calcMode;           // CALC_MODE_LOADCELL / CALC_MODE_RH_FALLBACK
+    uint8_t rhStatus;           // RH_STATUS_* (HEATING/DRYING/PLATEAU/DRY)
+    uint8_t loadCellZeroStreak; // consecutive 0.00 kg readings
+    float rhWaterLoss;          // RH-ESTIMATED water loss % (never a measurement)
+    uint8_t rhProgress;         // RH-ESTIMATED progress 0..100 %
 
     // Connection
     unsigned long lastUpdateMs;
@@ -91,6 +101,14 @@ inline void initDryerData() {
     dryerData.heaterPower = 0.0f;
     dryerData.batteryVoltage = 0.0f;
     dryerData.sht31Detected = false;
+    dryerData.loadCellFault = false;
+    dryerData.startBlocked = false;
+    dryerData.rhFallback = false;
+    dryerData.calcMode = 0;
+    dryerData.rhStatus = 0;
+    dryerData.loadCellZeroStreak = 0;
+    dryerData.rhWaterLoss = 0.0f;
+    dryerData.rhProgress = 0;
     dryerData.lastUpdateMs = 0;
     dryerData.connected = false;
     dryerData.dryingStartMs = 0;

@@ -1,10 +1,13 @@
 // espnow_protocol.h
 // Multi Dryer — Shared ESP-Now binary protocol
 //
+// Ported verbatim from references/HMIDisplay/espnow_protocol.h
+// (the HMI side uses this same header — keep it byte-identical).
+//
 // Controller (ESP32 38-pin) <-- ESP-Now --> HMIDisplay (ESP32-S3)
 //
 // Packet types:
-//   0x01  EspNowStatusPacket  — Controller → HMI  (sensor/state data)
+//   0x01  EspNowStatusPacket  — Controller → HMI  (SHT31 + load cell data)
 //   0x02  EspNowCmdPacket     — HMI → Controller  (control commands)
 //
 // Both ESP32 variants are little-endian Xtensa.
@@ -65,9 +68,23 @@
 #define FLAG_EXHAUST 0x04
 #define FLAG_PID     0x08
 #define FLAG_SHT31   0x10
+#define FLAG_LOADCELL_FAULT 0x20   // no usable weight; auto-complete blocked
+#define FLAG_START_BLOCKED  0x40   // last START_DRYING was rejected
+#define FLAG_RH_FALLBACK    0x80   // load cell failed; RH-based estimates are active
+
+// ── Calculation mode (EspNowStatusPacket.calcMode) ───────────────────────────
+#define CALC_MODE_LOADCELL    0     // water loss/EDT from the HX711 load cell
+#define CALC_MODE_RH_FALLBACK 1     // water loss/EDT estimated from chamber RH
+
+// ── RH fallback status (EspNowStatusPacket.rhStatus) ─────────────────────────
+#define RH_STATUS_UNKNOWN  0        // no usable RH trend yet
+#define RH_STATUS_HEATING  1        // estimator warming up / moisture release rising
+#define RH_STATUS_DRYING   2        // moisture release high, drying in progress
+#define RH_STATUS_PLATEAU  3        // moisture release falling (late stage)
+#define RH_STATUS_DRY      4        // moisture release has flattened out
 
 // ────────────────────────────────────────────────────────────────────
-// EspNowStatusPacket — Controller → HMI  (38 bytes)
+// EspNowStatusPacket — Controller → HMI  (46 bytes)
 // ────────────────────────────────────────────────────────────────────
 #pragma pack(push, 1)
 typedef struct {
@@ -77,14 +94,19 @@ typedef struct {
     float    temperature;     // °C
     float    humidity;        // %
     float    weight;          // kg
-    float    waterLoss;       // % water lost so far
+    float    waterLoss;       // % water lost so far (ACTUAL load-cell value, held at last good sample in fallback)
     float    setpoint;        // target temperature °C
     float    waterLossTarget; // target water loss %
     float    pidOutput;       // PID output
     uint16_t runtimeSeconds;  // seconds since drying started (0 if not drying)
     uint32_t estimatedEDT;    // Estimated time to completion in seconds
+    uint8_t  calcMode;        // CALC_MODE_LOADCELL / CALC_MODE_RH_FALLBACK
+    uint8_t  rhStatus;        // RH_STATUS_* (only meaningful in RH fallback)
+    uint8_t  loadCellZeroStreak; // consecutive 0.00 kg readings (0..255)
+    float    rhWaterLoss;     // RH-ESTIMATED water loss %, never an actual measurement
+    uint8_t  rhProgress;      // RH-ESTIMATED drying progress, 0..100 %
     uint8_t  checksum;        // XOR of bytes [0 .. sizeof-2]
-} EspNowStatusPacket;         // 1+1+1+4+4+4+4+4+4+4+2+4+1 = 38 bytes
+} EspNowStatusPacket;         // 1+1+1+4+4+4+4+4+4+4+2+4+1+1+1+4+1+1 = 46 bytes
 #pragma pack(pop)
 
 // ────────────────────────────────────────────────────────────────────

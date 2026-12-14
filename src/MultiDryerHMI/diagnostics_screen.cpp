@@ -7,6 +7,7 @@
 #include "dryer_data.h"
 #include "screen_manager.h"
 #include "serial_protocol.h"
+#include "espnow_protocol.h"
 
 // Widget references for updates
 static lv_obj_t* tempSensorDot = NULL;
@@ -16,6 +17,10 @@ static lv_obj_t* loadCellText = NULL;
 static lv_obj_t* i2cLabel = NULL;
 static lv_obj_t* connStatusLabel = NULL;
 static lv_obj_t* lastUpdateLabel = NULL;
+static lv_obj_t* calcModeLabel = NULL;
+static lv_obj_t* progressLabel = NULL;
+static lv_obj_t* rhWaterLossLabel = NULL;
+static lv_obj_t* zeroStreakLabel = NULL;
 static lv_obj_t* uptimeLabel = NULL;
 static lv_obj_t* freeHeapLabel = NULL;
 
@@ -310,6 +315,13 @@ lv_obj_t* createDiagnosticsScreen() {
 
     connStatusLabel = createInfoRow(rightCard, "Controller Link", "Disconnected");
     lastUpdateLabel = createInfoRow(rightCard, "Last Update", "Never");
+
+    // RH fallback / calculation-source diagnostics
+    calcModeLabel    = createInfoRow(rightCard, "Calc Mode", "LOADCELL");
+    progressLabel    = createInfoRow(rightCard, "Dry Progress", "---");
+    rhWaterLossLabel = createInfoRow(rightCard, "RH Water Loss", "~--- (est)");
+    zeroStreakLabel  = createInfoRow(rightCard, "Zero Streak", "0 / 5");
+
     uptimeLabel = createInfoRow(rightCard, "HMI Uptime", "0:00:00");
     freeHeapLabel = createInfoRow(rightCard, "Free Heap", "--- KB");
 
@@ -346,6 +358,16 @@ static const char* sensorStatusText(SensorStatus status) {
     }
 }
 
+static const char* rhStatusText(uint8_t status) {
+    switch (status) {
+        case RH_STATUS_HEATING: return "HEATING";
+        case RH_STATUS_DRYING:  return "DRYING";
+        case RH_STATUS_PLATEAU: return "PLATEAU";
+        case RH_STATUS_DRY:     return "DRY";
+        default:                return "UNKNOWN";
+    }
+}
+
 void updateDiagnosticsScreen() {
     if (!tempSensorDot) return;
 
@@ -358,6 +380,48 @@ void updateDiagnosticsScreen() {
     if (lv_obj_is_valid(loadCellDot) && lv_obj_is_valid(loadCellText)) {
         updateSensorDot(loadCellDot, dryerData.loadCellStatus);
         lv_label_set_text(loadCellText, sensorStatusText(dryerData.loadCellStatus));
+    }
+
+    // RH fallback / calculation source
+    if (lv_obj_is_valid(calcModeLabel)) {
+        lv_label_set_text(calcModeLabel, dryerData.rhFallback ? "RH FALLBACK" : "LOADCELL");
+        lv_obj_set_style_text_color(calcModeLabel,
+            dryerData.rhFallback ? COLOR_WARNING : COLOR_SUCCESS, 0);
+    }
+
+    if (lv_obj_is_valid(progressLabel)) {
+        if (dryerData.rhFallback) {
+            lv_label_set_text_fmt(progressLabel, "~%u%% (%s)",
+                                  (unsigned)dryerData.rhProgress,
+                                  rhStatusText(dryerData.rhStatus));
+        } else if (dryerData.targetWaterLoss > 0.01f) {
+            int p = (int)((dryerData.waterLoss / dryerData.targetWaterLoss) * 100.0f);
+            if (p < 0) p = 0;
+            if (p > 100) p = 100;
+            lv_label_set_text_fmt(progressLabel, "%d%% (WEIGHT)", p);
+        } else {
+            lv_label_set_text(progressLabel, "---");
+        }
+    }
+
+    if (lv_obj_is_valid(rhWaterLossLabel)) {
+        if (dryerData.rhFallback) {
+            lv_label_set_text_fmt(rhWaterLossLabel, "~%.1f%% (est)", dryerData.rhWaterLoss);
+            lv_obj_set_style_text_color(rhWaterLossLabel, COLOR_WARNING, 0);
+        } else {
+            lv_label_set_text(rhWaterLossLabel, "-- (load cell)");
+            lv_obj_set_style_text_color(rhWaterLossLabel, COLOR_TEXT_PRIMARY, 0);
+        }
+    }
+
+    if (lv_obj_is_valid(zeroStreakLabel)) {
+        const uint8_t zeroTrigger = 5;  // matches controller DRYER_ZERO_STREAK_TICKS
+        lv_label_set_text_fmt(zeroStreakLabel, "%u / %u",
+                              (unsigned)dryerData.loadCellZeroStreak,
+                              (unsigned)zeroTrigger);
+        lv_obj_set_style_text_color(zeroStreakLabel,
+            (dryerData.loadCellZeroStreak >= zeroTrigger)
+                ? COLOR_DANGER : COLOR_TEXT_PRIMARY, 0);
     }
 
     // I2C

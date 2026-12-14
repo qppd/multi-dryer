@@ -16,10 +16,12 @@
 static void bootCompleteCallback(lv_timer_t* timer) {
     (void)timer;  // LVGL handles deletion via repeat_count = 1
 
-    // Cold boot detected (HMI just started from OFF).
-    // Tell the controller to tare the load cell — the HX711 offset drifts on
-    // power cycle, and the controller deliberately does not auto-tare on boot.
-    sendTareScale();
+    // Do NOT tare the scale on every HMI boot. The controller already tares
+    // itself on a cold boot when no session is restored, and re-taring here
+    // would zero out whatever is currently on the platform (e.g. product
+    // loaded before the HMI rebooted), corrupting the water-loss reference.
+    // Instead, ask for a fresh status packet so the dashboard shows live data.
+    sendStatusRequest();
 
     loadScreen(SCREEN_DASHBOARD);
 }

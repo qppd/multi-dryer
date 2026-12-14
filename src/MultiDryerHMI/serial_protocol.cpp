@@ -7,6 +7,7 @@
 #include "serial_protocol.h"
 #include "espnow_protocol.h"
 #include "lvgl_v8_port.h"  // for lvgl_port_lock / lvgl_port_unlock
+#include "ui_optimistic_state.h"
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
@@ -41,6 +42,18 @@ static void applyStatusPacket(const EspNowStatusPacket& pkt) {
     dryerData.exhaustOn  = (pkt.flags & FLAG_EXHAUST) != 0;
     dryerData.pidEnabled = (pkt.flags & FLAG_PID)     != 0;
     dryerData.sht31Detected = (pkt.flags & FLAG_SHT31) != 0;
+    dryerData.loadCellFault = (pkt.flags & FLAG_LOADCELL_FAULT) != 0;
+    dryerData.startBlocked  = (pkt.flags & FLAG_START_BLOCKED)  != 0;
+    dryerData.rhFallback    = (pkt.flags & FLAG_RH_FALLBACK)    != 0;
+    dryerData.loadCellStatus = dryerData.loadCellFault ? SENSOR_ERROR : SENSOR_OK;
+
+    // RH fallback data (only meaningful when FLAG_RH_FALLBACK is set; the
+    // controller still sends shadow values otherwise and the UI ignores them).
+    dryerData.calcMode           = pkt.calcMode;
+    dryerData.rhStatus           = pkt.rhStatus;
+    dryerData.loadCellZeroStreak = pkt.loadCellZeroStreak;
+    dryerData.rhWaterLoss        = pkt.rhWaterLoss;
+    dryerData.rhProgress         = pkt.rhProgress;
 
     dryerData.temperature     = pkt.temperature;
     dryerData.humidity        = pkt.humidity;
@@ -54,6 +67,12 @@ static void applyStatusPacket(const EspNowStatusPacket& pkt) {
 
     dryerData.lastUpdateMs = millis();
     dryerData.connected    = true;
+
+    // A rejected START must drop the optimistic DRYING state immediately,
+    // otherwise the UI shows heating/fan icons for the full grace period.
+    if (dryerData.startBlocked) {
+        uiOptimisticClear();
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────

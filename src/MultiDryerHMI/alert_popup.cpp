@@ -9,7 +9,8 @@
 static lv_obj_t* activeAlert = NULL;
 static bool alertShown = false;
 static bool dryingCompleteShown = false;
-static DryerState lastKnownState = STATE_IDLE;
+static unsigned long completeSinceMs = 0;   // COMPLETE must persist before popup
+static unsigned long lastScaleAlertMs = 0;
 
 // Dismiss callback
 static void alertDismissCb(lv_event_t* e) {
@@ -21,7 +22,8 @@ void alertInit() {
     activeAlert = NULL;
     alertShown = false;
     dryingCompleteShown = false;
-    lastKnownState = STATE_IDLE;
+    completeSinceMs = 0;
+    lastScaleAlertMs = 0;
 }
 
 void showAlert(const char* title, const char* message, AlertType type) {
@@ -228,10 +230,48 @@ void checkAlerts() {
         }
     }
 
-    // Drying complete detection — elapsed time from the controller (pause-aware)
-    if (dryerData.systemState == STATE_COMPLETE && lastKnownState == STATE_DRYING && !dryingCompleteShown) {
-        showDryingComplete(dryerData.waterLoss, dryerData.dryingElapsedMs);
+    // Load-cell health / rejected START (controller-authoritative flags)
+    if ((dryerData.loadCellFault || dryerData.startBlocked) && !alertShown) {
+        // Repeating a fallback notice too often is distracting; the yellow
+        // dashboard badge / diagnostics page already show the active mode.
+        unsigned long repeatMs = dryerData.rhFallback ? 300000UL : 30000UL;
+        if (lastScaleAlertMs == 0 ||
+            (millis() - lastScaleAlertMs) > repeatMs) {
+            lastScaleAlertMs = millis();
+            if (dryerData.rhFallback) {
+                showAlert("RH FALLBACK ACTIVE",
+                          "Load cell is not responding.\n"
+                          "Drying continues using RH-based ESTIMATES (not weight).\n"
+                          "Auto-complete is disabled; check the HX711 wiring.",
+                          ALERT_WARNING);
+            } else if (dryerData.loadCellFault) {
+                showAlert("SCALE FAULT",
+                          "No usable weight reading.\n"
+                          "Auto-complete is blocked.\n"
+                          "Check the HX711 / load-cell wiring.",
+                          ALERT_ERROR);
+            } else {
+                showAlert("START BLOCKED",
+                          "Scale is not ready or the reading is too low.\n"
+                          "Tare with an empty platform, place the product,\n"
+                          "then press START again.",
+                          ALERT_WARNING);
+            }
+        }
     }
 
-    lastKnownState = dryerData.systemState;
+    // Drying complete detection — do not trust a single packet. The COMPLETE
+    // state must persist, and a load-cell fault suppresses the completion popup.
+    if (dryerData.systemState == STATE_COMPLETE) {
+        if (completeSinceMs == 0) completeSinceMs = millis();
+        if (!dryingCompleteShown && !dryerData.loadCellFault &&
+            (millis() - completeSinceMs) >= 2000UL) {
+            showDryingComplete(dryerData.waterLoss, dryerData.dryingElapsedMs);
+        }
+    } else {
+        completeSinceMs = 0;
+        if (dryerData.systemState == STATE_DRYING) {
+            dryingCompleteShown = false;   // new session can complete again
+        }
+    }
 }
