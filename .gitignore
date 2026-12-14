@@ -53,3 +53,7 @@ desktop.ini
 # Logs
 *.log
 npm-debug.log*
+
+# ── 3D prints (model/) ───────────────────────────────────────────────────────
+model/*.stl
+model/*.gcode
