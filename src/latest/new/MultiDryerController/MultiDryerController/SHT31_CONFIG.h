@@ -4,8 +4,8 @@
 // Uses the Adafruit_SHT31 library — the same code path proven on the FishDryer
 // hardware — but keeps the multi-dryer's polling cadence: one measurement every
 // SHT31_READ_INTERVAL_MS, never inside the fast control loop. A single
-// readBoth() blocks ~15-30 ms once per 2 s, which is harmless here (the HX711
-// is polled from loop() and at worst misses one 10 SPS conversion window).
+// readBoth() blocks ~15-30 ms once per 2 s, which is harmless here (the load
+// cell is polled by the Arduino Uno and the ESP32 only services the UART).
 //
 // Address: modules answer at 0x44 (default) or 0x45 (ADDR pin HIGH). Both are
 // probed automatically instead of hard-coding one, and the sensor is re-detected

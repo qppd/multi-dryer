@@ -1,36 +1,45 @@
 // LOADCELL_CONFIG.h
-// Multi Dryer Controller — HX711 load cell (weight in kg).
+// Multi Dryer Controller — remote HX711 load cell (Arduino Uno) over UART2.
 //
-// Library: HX711_ADC by Olav Kallhovd (https://github.com/olkal/HX711_ADC).
-// This is NOT bogde's / Rob Tillaart's "HX711" library — those also ship an
-// HX711.h, so install only HX711_ADC (or the sketch may pick the wrong one).
+// The HX711 driver, tare and calibration now live on a dedicated Arduino Uno
+// (see src/latest/new/MultiDryerUno/MultiDryerUno.ino). This file is only a
+// line-oriented client: it polls weight frames from the Uno, forwards
+// tare/calibration requests, and caches the last sample.
 //
-// Wiring (HX711 -> ESP32 38-pin):
-//   HX711 DT  -> GPIO33   (LOADCELL_DOUT_PIN)
-//   HX711 SCK -> GPIO32   (LOADCELL_SCK_PIN)
-//   HX711 VCC -> 3V3, HX711 GND -> GND
+// Wiring (ESP32 38-pin <-> Arduino Uno):
+//   ESP32 GPIO17 (TX2) -> Uno D8 (SoftwareSerial RX)
+//   ESP32 GPIO16 (RX2) <- Uno D7 (SoftwareSerial TX)   [5 V -> divider -> 3V3]
+//   GND                <-> GND
 //
-// Behaviour:
-//   - updateLoadCell() must be called on every loop() pass; HX711_ADC reads
-//     one conversion at a time and needs the frequent polling.
-//   - The sketch auto-tares on boot only when no drying session was restored
-//     (see setup()), so a controller-only reboot still shows weight. An active
-//     session keeps its saved zero reference. The HMI no longer sends a
-//     boot-time TARE (it could zero out product already on the platform).
-//   - Calibration factor is persisted in ESP32 NVS (Preferences) under
-//     namespace "loadcell", key "factor_v2", and restored on every boot.
+// The rest of the controller keeps the same API as the old local HX711 driver:
+//   initLoadCell(), updateLoadCell(), readLoadCell(), readLoadCellChecked(),
+//   tareLoadCell(), calibrateLoadCell(), loadCellSerialTask(), ...
 //
-// Bench serial commands (115200 baud, "Newline" line ending):
+// Behaviour notes:
+//   - updateLoadCell() must still be called every loop(): it services the UART
+//     and issues a new "get-weight" request every LOADCELL_POLL_INTERVAL_MS.
+//   - readLoadCell()/readLoadCellChecked() are cheap cache lookups. They only
+//     return a value when a fresh frame arrived (LOADCELL_READY_TIMEOUT_MS).
+//   - Tare/calibration are request/response and block for a few seconds. They
+//     are only issued from the HMI (diagnostics) or the bench serial prompt,
+//     never from the 1 Hz control tick.
+//   - The Uno persists both the calibration factor and the tare offset in its
+//     own EEPROM. The ESP32 additionally stores the offset in NVS as part of
+//     the drying session, so a session restore re-applies the same zero point
+//     even if the Uno was re-flashed or replaced.
+//
+// Bench serial commands (ESP32 USB, 115200 baud, "Newline" line ending):
 //   HELP                show this list
 //   TARE                zero the scale (empty platform)
 //   CALIBRATE:<kg>      calibrate with a known weight, e.g. CALIBRATE:20.5
 //   READ                print one reading
-//   STATUS              factor, stream state, readiness, current weight
-//   FACTOR              print the active calibration factor
-//   FACTOR:<value>      set the factor manually and save it
-//   RESET_CAL           forget the stored calibration, back to default factor
+//   STATUS              link / factor / offset / current weight
+//   FACTOR              print the active calibration factor (counts/gram)
+//   FACTOR:<value>      set the Uno factor manually and save it
+//   RESET_CAL           forget the stored calibration on the Uno
 //   STREAM:ON|OFF       enable/disable periodic weight output
 //   INTERVAL:<ms>       periodic output period, e.g. INTERVAL:500
+//   UNO:<command>       forward a raw line to the Uno and print its reply
 //
 // NOTE: the serial TARE/CALIBRATE commands bypass the HMI's "session active"
 // guard in espnow_link.h. Use them on the bench only, with no drying session
@@ -41,57 +50,23 @@
 
 #include <Arduino.h>
 #include <math.h>
-#include <Preferences.h>
-#include <HX711_ADC.h>
 #include "PINS_CONFIG.h"
 
-// ===========================================================
-// Calibration factor — used only when no valid value exists in
-// NVS. The value is counts per kg (HX711_ADC divides raw counts
-// by it). After CALIBRATE:<kg> the computed factor is saved and
-// restored automatically on boot.
-// ===========================================================
-#define LOADCELL_CALIBRATION_FACTOR  -10697.956054f
+// ── Uno link ─────────────────────────────────────────────────────────────────
+#define LOADCELL_LINK_BAUD              9600
+#define LOADCELL_POLL_INTERVAL_MS       150    // ~6.7 weighings/s (9600 baud)
+#define LOADCELL_RESPONSE_TIMEOUT_MS    400    // retry sooner than this = lost frame
+#define LOADCELL_READY_TIMEOUT_MS      1200    // older than this = no live sample
+#define LOADCELL_HANDSHAKE_TIMEOUT_MS  5000    // Uno boot includes ~2 s HX711 settle
+#define LOADCELL_TARE_TIMEOUT_MS      10000    // Uno tares for ~2 s, allow margin
+#define LOADCELL_CAL_TIMEOUT_MS       15000    // refreshDataSet() + compute
 
-// Stabilizing time (ms) before the first conversions are accepted
-#define LOADCELL_STABILIZING_MS      2000
+// Hardware UART2 (pins from PINS_CONFIG.h)
+#define LOADCELL_LINK Serial2
 
-// If no new sample arrived for this long, the HX711 is considered dead
-#define LOADCELL_READY_TIMEOUT_MS    1000
-
-// NVS namespace/key for the calibration factor.
-// "factor_v2": the previous firmware used a different HX711 library whose
-// saved factor had the opposite meaning (kg/count instead of counts/kg).
-// A new key guarantees a stale value can never be applied as a huge weight.
-#define LOADCELL_PREFS_NS  "loadcell"
-#define LOADCELL_PREFS_KEY "factor_v2"
-#define LOADCELL_PREFS_KEY_LEGACY "factor"
-
-// HX711_ADC instance (pins come from PINS_CONFIG.h)
-HX711_ADC loadCell(LOADCELL_DOUT_PIN, LOADCELL_SCK_PIN);
-
-// Last filtered reading (kg) and millis() of the last new conversion
+// Last filtered reading (kg) and millis() of the last new frame
 float    loadCellKg         = 0.0f;
 uint32_t loadCellLastDataMs = 0;
-uint32_t loadCellLastRecoverMs = 0;
-
-// Defined below; initLoadCell() polls it while waiting for the first sample.
-bool updateLoadCell();
-bool readLoadCellChecked(float& kg);
-
-// HX711_ADC shifts the 24-bit value out by bit-banging SCK. If an interrupt
-// keeps SCK HIGH for more than ~60 us the HX711 can latch into power-down
-// mode and stop converting. The library's SCK_DISABLE_INTERRUPTS option
-// defaults to 0, so wrap every read here instead of depending on a patched
-// copy of the library. The critical section is only ~27 SCK pulses (tens of
-// microseconds) and runs at most once per conversion, so Wi-Fi/ESP-NOW is
-// not affected.
-static inline uint8_t loadCellUpdateSafe() {
-    noInterrupts();
-    uint8_t updated = loadCell.update();
-    interrupts();
-    return updated;
-}
 
 // Serial weight stream (bench diagnostics)
 bool     loadCellStreamEnabled  = true;
@@ -99,303 +74,428 @@ uint32_t loadCellPrintIntervalMs = 1000;
 uint32_t loadCellLastPrintMs     = 0;
 String   loadCellCmdLine;
 
-// A calibration factor is valid if it is finite and non-zero. Negative
-// factors are legal: they mean the load cell is wired with A+/A- reversed
-// (raw counts run negative, weight still comes out positive).
-static bool loadCellFactorValid(float factor) {
-    return isfinite(factor) && fabsf(factor) > 1e-6f && fabsf(factor) < 1e12f;
+// ── Link / cache state ───────────────────────────────────────────────────────
+static float    _loadCellFactor     = 0.0f;   // Uno counts/gram (display only)
+static long     _loadCellTareOffset = 0;      // Uno HX711 offset-binary zero
+static bool     _loadCellOffsetKnown = false;
+static bool     _loadCellLinkUp     = false;  // answered ping
+static bool     _loadCellLinkJustUp = false;
+static bool     _loadCellBusy       = false;  // blocking request/response active
+static bool     _loadCellNewSample  = false;
+static bool     _awaitingWeight     = false;
+static uint32_t _loadCellLastReqMs  = 0;
+static uint32_t _loadCellLastPingMs = 0;
+static String   _loadCellRxLine;
+
+// Blocking-wait matcher state
+static String _loadCellWaitToken;
+static String _loadCellWaitValue;
+static bool   _loadCellWaitMatched = false;
+static bool   _loadCellWaitFailed  = false;
+
+// Set only while UNO:<cmd> is streaming replies to the USB console
+static bool _loadCellLogAllLines = false;
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+static bool loadCellLineIsFailure(const String& line) {
+    return line.startsWith("ERROR:") ||
+           line.startsWith("CALIBRATION:FAILED") ||
+           line.startsWith("TARE:TIMEOUT") ||
+           line.startsWith("CAL:FAILED") ||
+           line.startsWith("OFFSET:FAILED");
 }
 
-// --- NVS helpers --------------------------------------------
-void loadCellSaveFactor(float factor) {
-    Preferences prefs;
-    prefs.begin(LOADCELL_PREFS_NS, false);   // read-write
-    prefs.putFloat(LOADCELL_PREFS_KEY, factor);
-    prefs.remove(LOADCELL_PREFS_KEY_LEGACY); // drop any old-library value
-    prefs.end();
+static float loadCellParseFactor(const String& line, uint8_t prefixLen) {
+    if (line.length() <= prefixLen) return 0.0f;
+    float f = line.substring(prefixLen).toFloat();
+    return isfinite(f) ? f : 0.0f;
 }
 
-float getCalibrationFactor() {
-    return loadCell.getCalFactor();
-}
+// One complete line from the Uno.
+static void loadCellHandleLine(String line) {
+    line.trim();
+    if (line.length() == 0) return;
 
-// Apply a factor manually and persist it
-void setCalibrationFactor(float factor) {
-    if (!loadCellFactorValid(factor)) {
-        Serial.println(F("Invalid factor (must be finite and non-zero)."));
-        return;
-    }
-    loadCell.setCalFactor(factor);
-    loadCellSaveFactor(factor);
-}
-
-// Forget the stored factor and go back to the default
-void clearCalibration() {
-    Preferences prefs;
-    prefs.begin(LOADCELL_PREFS_NS, false);
-    prefs.remove(LOADCELL_PREFS_KEY);
-    prefs.remove(LOADCELL_PREFS_KEY_LEGACY);   // drop the old-library value too
-    prefs.end();
-    loadCell.setCalFactor(LOADCELL_CALIBRATION_FACTOR);
-}
-
-void loadCellRestoreFactor() {
-    Preferences prefs;
-    prefs.begin(LOADCELL_PREFS_NS, true);    // read-only
-    float savedFactor = prefs.getFloat(LOADCELL_PREFS_KEY, 0.0f);
-    prefs.end();
-
-    if (loadCellFactorValid(savedFactor)) {
-        loadCell.setCalFactor(savedFactor);
-        Serial.printf("Load cell: restored calibration factor %.6f from NVS.\n", savedFactor);
-        return;
+    if (_loadCellLogAllLines) {
+        Serial.printf("[UNO] %s\n", line.c_str());
     }
 
-    loadCell.setCalFactor(LOADCELL_CALIBRATION_FACTOR);
-    Serial.println(F("Load cell: no valid calibration found, using default factor."));
-    Serial.println(F("  Send TARE then CALIBRATE:<kg> to calibrate."));
-}
-
-// --- Tare-offset bridge for DRYER_STATE.h --------------------
-// The drying session saves the HX711 zero reference so it survives a reboot.
-// HX711_ADC stores it as an offset-binary raw value (smoothed raw XOR 0x800000).
-long loadCellGetOffset() {
-    return loadCell.getTareOffset();
-}
-
-void loadCellSetOffset(long offset) {
-    loadCell.setTareOffset(offset);
-    loadCellKg = loadCell.getData();   // refresh the cache with the new zero
-}
-
-// Fill the moving-average dataset with conversions. HX711_ADC needs one
-// update() per sample; this also gives the converter time to finish its first
-// conversion after power-up. Bounded so a missing HX711 never hangs boot.
-static int loadCellSettle(uint32_t durationMs, uint32_t extraMs) {
-    const int      needed   = loadCell.getSamplesInUse() + 2;   // + ignore-high/low
-    int            samples  = 0;
-    uint32_t       started  = millis();
-    const uint32_t hardStop = durationMs + extraMs;
-
-    while ((millis() - started) < durationMs || samples < needed) {
-        if (loadCellUpdateSafe()) {
-            loadCellKg         = loadCell.getData();
+    if (line.startsWith("WEIGHT_KG:")) {
+        float kg = line.substring(10).toFloat();
+        if (isfinite(kg)) {
+            loadCellKg         = kg;
             loadCellLastDataMs = millis();
-            samples++;
+            _loadCellNewSample = true;
         }
-        if ((millis() - started) > hardStop) break;   // no HX711 -> don't hang boot
+        _awaitingWeight = false;
+
+    } else if (line.startsWith("CAL_FACTOR_LOADED:")) {
+        _loadCellFactor = loadCellParseFactor(line, 18);
+
+    } else if (line.startsWith("CAL_FACTOR_DEFAULT:")) {
+        _loadCellFactor = loadCellParseFactor(line, 19);
+
+    } else if (line.startsWith("CAL_FACTOR_SET:")) {
+        _loadCellFactor = loadCellParseFactor(line, 15);
+
+    } else if (line.startsWith("CAL_FACTOR:")) {
+        _loadCellFactor = loadCellParseFactor(line, 11);
+
+    } else if (line.startsWith("TARE_OFFSET_LOADED:")) {
+        _loadCellTareOffset  = line.substring(19).toInt();
+        _loadCellOffsetKnown = true;
+
+    } else if (line.startsWith("TARE_OFFSET:")) {
+        _loadCellTareOffset  = line.substring(12).toInt();
+        _loadCellOffsetKnown = true;
+
+    } else if (line == "PONG") {
+        if (!_loadCellLinkUp) {
+            _loadCellLinkUp     = true;
+            _loadCellLinkJustUp = true;
+            Serial.println(F("[LOADCELL] Uno link up (PONG)."));
+        }
+
+    } else if (line.startsWith("SYSTEM:READY")) {
+        // Uno boot banner — harmless, keep the USB log tidy
+
+    } else if (line.startsWith("ERROR:")) {
+        // A rejected request (HX711 missing, calibration busy, ...). Release
+        // the outstanding poll so the next get-weight is not delayed.
+        _awaitingWeight = false;
+    }
+
+    // Resolve a blocking command wait (armed by loadCellCommandWait()).
+    if (_loadCellWaitToken.length() > 0) {
+        if (line.startsWith(_loadCellWaitToken)) {
+            _loadCellWaitMatched = true;
+            _loadCellWaitValue   = line.substring(_loadCellWaitToken.length());
+            _loadCellWaitValue.trim();
+        } else if (loadCellLineIsFailure(line)) {
+            _loadCellWaitFailed = true;
+            _loadCellWaitValue  = line;
+        }
+    }
+}
+
+static void loadCellPollSerial() {
+    while (LOADCELL_LINK.available() > 0) {
+        char c = (char)LOADCELL_LINK.read();
+        if (c == '\n') {
+            loadCellHandleLine(_loadCellRxLine);
+            _loadCellRxLine = "";
+        } else if (c != '\r') {
+            if (_loadCellRxLine.length() < 96) {   // runaway guard
+                _loadCellRxLine += c;
+            }
+        }
+    }
+}
+
+static void loadCellFlushInput() {
+    while (LOADCELL_LINK.available() > 0) LOADCELL_LINK.read();
+    _loadCellRxLine = "";
+    _awaitingWeight = false;
+}
+
+static void loadCellSend(const String& cmd) {
+    LOADCELL_LINK.print(cmd);
+    LOADCELL_LINK.print('\n');
+}
+
+// Send one command and block until `token` (or a failure line) arrives.
+// Returns true on success; `valueOut` receives the text after the token.
+static bool loadCellCommandWait(const String& cmd, const char* token,
+                                uint32_t timeoutMs, String* valueOut = nullptr) {
+    loadCellFlushInput();
+
+    _loadCellWaitToken   = token;
+    _loadCellWaitValue   = "";
+    _loadCellWaitMatched = false;
+    _loadCellWaitFailed  = false;
+    _loadCellBusy        = true;
+
+    loadCellSend(cmd);
+
+    const uint32_t start = millis();
+    while ((millis() - start) < timeoutMs) {
+        loadCellPollSerial();
+        if (_loadCellWaitMatched || _loadCellWaitFailed) break;
         delay(1);
     }
-    return samples;
+
+    const bool ok = _loadCellWaitMatched && !_loadCellWaitFailed;
+    if (valueOut) *valueOut = _loadCellWaitValue;
+
+    _loadCellWaitToken = "";
+    _loadCellBusy      = false;
+    return ok;
 }
 
-// --- Lifecycle ----------------------------------------------
+// Pull factor + tare offset from the Uno after a link (re)connect.
+static void loadCellRequestInfo() {
+    String value;
+    if (loadCellCommandWait(F("factor:get"), "CAL_FACTOR:", 800, &value)) {
+        Serial.printf("[LOADCELL] Uno factor %.6f counts/g\n", _loadCellFactor);
+    } else {
+        Serial.println(F("[LOADCELL] could not read factor from Uno"));
+    }
+
+    if (loadCellCommandWait(F("offset:get"), "TARE_OFFSET:", 800, &value)) {
+        Serial.printf("[LOADCELL] Uno tare offset %ld\n", _loadCellTareOffset);
+    } else {
+        Serial.println(F("[LOADCELL] could not read tare offset from Uno"));
+    }
+}
+
+// ── Lifecycle ────────────────────────────────────────────────────────────────
 void initLoadCell() {
-    Serial.printf("Load cell: pins DOUT=%d SCK=%d\n",
-                  LOADCELL_DOUT_PIN, LOADCELL_SCK_PIN);
+    Serial.printf("[LOADCELL] UART2 RX=%d TX=%d @%d baud (Arduino Uno)\n",
+                  LOADCELL_UART_RX_PIN, LOADCELL_UART_TX_PIN, LOADCELL_LINK_BAUD);
 
-    loadCell.begin();
-    loadCellRestoreFactor();
+    LOADCELL_LINK.begin(LOADCELL_LINK_BAUD, SERIAL_8N1,
+                        LOADCELL_UART_RX_PIN, LOADCELL_UART_TX_PIN);
+    delay(100);
 
-    Serial.printf("Load cell: stabilizing %lu ms... ",
-                  (unsigned long)LOADCELL_STABILIZING_MS);
-
-    int samples = loadCellSettle(LOADCELL_STABILIZING_MS, 3000UL);
-    Serial.printf("done (%d samples).\n", samples);
-
-    // If the HX711 never pulled DOUT low, try one power cycle. This recovers
-    // the case where SCK was left HIGH by the bootloader/previous firmware and
-    // the HX711 latched into power-down mode.
-    if (loadCellLastDataMs == 0) {
-        Serial.printf("WARNING: HX711 not responding (DOUT=%d, signal timeout=%s).\n",
-                      digitalRead(LOADCELL_DOUT_PIN),
-                      loadCell.getSignalTimeoutFlag() ? "yes" : "no");
-        Serial.println(F("  Power-cycling the HX711 and retrying..."));
-        loadCell.powerDown();
-        delay(20);
-        loadCell.powerUp();
-        delay(100);
-        samples = loadCellSettle(1500UL, 2000UL);
-        Serial.printf("  retry: %d samples.\n", samples);
+    // The Uno blocks ~2 s in LoadCell.start() while the HX711 settles, so ping
+    // with retries instead of a single short timeout.
+    bool up = false;
+    const uint32_t start = millis();
+    while ((millis() - start) < LOADCELL_HANDSHAKE_TIMEOUT_MS) {
+        if (loadCellCommandWait(F("ping"), "PONG", 400)) {
+            up = true;
+            break;
+        }
+        delay(150);
     }
 
-    if (loadCellLastDataMs == 0) {
-        loadCellKg = 0.0f;
-        loadCellLastPrintMs = millis();
-        Serial.println(F("WARNING: HX711 still not responding! Check wiring:"));
-        Serial.println(F("  HX711 DT  -> GPIO33, SCK -> GPIO32, VCC -> 3V3, GND -> GND."));
-        Serial.println(F("  Load cell: weight will read 0 until the HX711 replies."));
-        return;
+    _loadCellLinkUp = up;
+
+    if (up) {
+        Serial.println(F("[LOADCELL] Arduino Uno link ready."));
+        _loadCellLinkJustUp = false;
+        loadCellRequestInfo();
+    } else {
+        Serial.println(F("[LOADCELL] WARNING: no PONG from the Uno."));
+        Serial.println(F("[LOADCELL]   Weight polling continues; tare/calibrate"));
+        Serial.println(F("[LOADCELL]   need MultiDryerUno flashed on the Uno."));
     }
 
-    Serial.printf("Load cell: SPS = %.1f, conversion = %.2f ms\n",
-                  loadCell.getSPS(), loadCell.getConversionTime());
-    if (loadCell.getSPS() < 7.0f) {
-        Serial.println(F("  WARNING: sampling rate too low - check wiring."));
+    // Prime the cache so the first HMI status packet is not 0 kg.
+    loadCellCommandWait(F("get-weight"), "WEIGHT_KG:", 800);
+
+    if (loadCellLastDataMs != 0) {
+        Serial.printf("[LOADCELL] first reading %.3f kg\n", loadCellKg);
+    } else {
+        Serial.println(F("[LOADCELL] WARNING: no weight frame received yet."));
+        Serial.println(F("[LOADCELL]   ESP32 GPIO16 <- Uno D7 (divider), GPIO17 -> D8, GND-GND"));
     }
-    Serial.println(F("HX711 load cell ready (kg)."));
 
     loadCellLastPrintMs = millis();
 }
 
-// If conversions stop (HX711 latched in power-down after an interrupt held SCK
-// high, or a transient supply glitch), try to recover it by power-cycling.
-// Throttled so an unplugged sensor does not stall the loop.
-static void loadCellTryRecover(uint32_t now) {
-    if (loadCellLastDataMs == 0) return;                   // init handles first start
-    if ((now - loadCellLastDataMs) < LOADCELL_READY_TIMEOUT_MS) return;
-    if ((now - loadCellLastRecoverMs) < 5000UL) return;
+// ── Polling / loop service ───────────────────────────────────────────────────
+static void loadCellServicePoll() {
+    if (_loadCellBusy) return;
 
-    loadCellLastRecoverMs = now;
-    Serial.println(F("Load cell: no conversions — power-cycling HX711."));
-    loadCell.powerDown();
-    delay(20);
-    loadCell.powerUp();
-    delay(100);
-}
+    const uint32_t now = millis();
 
-// Call from loop() as often as possible — one HX711_ADC conversion per call.
-bool updateLoadCell() {
-    if (loadCellUpdateSafe()) {
-        loadCellKg         = loadCell.getData();
-        loadCellLastDataMs = millis();
-        return true;
+    // Recover a link that was not up at boot (Uno flashed/reset later).
+    if (!_loadCellLinkUp && (now - _loadCellLastPingMs) >= 1000UL) {
+        _loadCellLastPingMs = now;
+        loadCellSend(F("ping"));
     }
-    loadCellTryRecover(millis());
-    return false;
+
+    if (_loadCellLinkJustUp) {
+        _loadCellLinkJustUp = false;
+        loadCellRequestInfo();
+    }
+
+    // One outstanding get-weight at a time. A missing reply is retried after
+    // LOADCELL_RESPONSE_TIMEOUT_MS, otherwise frames are requested at the
+    // normal poll interval.
+    const bool due = ((now - _loadCellLastReqMs) >= LOADCELL_POLL_INTERVAL_MS) &&
+                     (!_awaitingWeight ||
+                      (now - _loadCellLastReqMs) >= LOADCELL_RESPONSE_TIMEOUT_MS);
+
+    if (due) {
+        _loadCellLastReqMs = now;
+        _awaitingWeight    = true;
+        loadCellSend(F("get-weight"));
+    }
 }
 
-// True while fresh samples keep arriving
+// Call from loop() as often as possible. Returns true when a new weight frame
+// arrived since the previous call (used by startDrying()'s sample loop).
+bool updateLoadCell() {
+    _loadCellNewSample = false;
+
+    loadCellPollSerial();
+
+    if (!_loadCellBusy) {
+        loadCellServicePoll();
+    }
+
+    return _loadCellNewSample;
+}
+
+// True while fresh frames keep arriving from the Uno
 bool loadCellReady() {
     return (loadCellLastDataMs != 0) &&
            ((millis() - loadCellLastDataMs) < LOADCELL_READY_TIMEOUT_MS);
 }
 
-// Returns weight in KG. 0 when the sensor is dead; negative noise clamped.
-// (getData() is a cheap moving-average lookup — it does not block.)
-// NOTE: only use this for display/diagnostics. Water-loss/completion logic must
-// use readLoadCellChecked() so a missing sample is never mistaken for 0 kg.
+bool loadCellLinkUp() {
+    return _loadCellLinkUp;
+}
+
+// Returns weight in KG. 0 when the link is stale; negative noise clamped.
 float readLoadCell() {
-    if (!loadCellReady()) {
-        return 0.0f;
-    }
-    float kg = loadCell.getData();
+    if (!loadCellReady()) return 0.0f;
+    float kg = loadCellKg;
     if (!isfinite(kg)) return 0.0f;
     if (kg < 0.0f) kg = 0.0f;
     return kg;
 }
 
-// Checked read for the state machine: true only for a fresh, finite sample.
-// Small negative noise at zero load is clamped to 0 (as in readLoadCell);
-// while drying, the state machine rejects any weight below 2 % of the initial
-// weight as suspect, so a dead/railed sensor cannot be mistaken for 100 % loss.
+// Checked read for the state machine: true only for a fresh, finite frame.
 bool readLoadCellChecked(float& kg) {
     if (!loadCellReady()) return false;
-    float v = loadCell.getData();
+    float v = loadCellKg;
     if (!isfinite(v)) return false;
     if (v < 0.0f) v = 0.0f;
     kg = v;
     return true;
 }
 
-// Zero the scale (call with nothing on it). Uses the non-blocking tare API so
-// every read goes through loadCellUpdateSafe() rather than the library's
-// internal blocking loop.
-void tareLoadCell() {
+// ── Calibration / tare / session offset ──────────────────────────────────────
+float getCalibrationFactor() {
+    return _loadCellFactor;
+}
+
+// The Uno owns the tare offset, but the drying session mirrors it in NVS.
+bool loadCellOffsetKnown() {
+    return _loadCellOffsetKnown;
+}
+
+long loadCellGetOffset() {
+    return _loadCellTareOffset;
+}
+
+void loadCellSetOffset(long offset) {
     if (!loadCellReady()) {
-        Serial.println(F("HX711 not ready - tare aborted."));
+        Serial.println(F("[LOADCELL] offset restore skipped — Uno link not ready"));
         return;
     }
 
-    Serial.print(F("Taring... "));
-    loadCell.tareNoDelay();
-
-    const uint32_t start   = millis();
-    const uint32_t timeout = (uint32_t)loadCell.getSettlingTime() + 3000UL;
-
-    while (!loadCell.getTareStatus()) {
-        loadCellUpdateSafe();
-        if ((millis() - start) > timeout) {
-            Serial.println(F("TIMEOUT!"));
-            Serial.println(F("  Check that the HX711 is connected and powered."));
-            return;
-        }
-        delay(1);
+    const String cmd = "offset:set:" + String(offset);
+    if (!loadCellCommandWait(cmd, "OFFSET:OK", 900)) {
+        Serial.printf("[LOADCELL] failed to restore tare offset %ld\n", offset);
+        return;
     }
 
-    loadCellKg         = loadCell.getData();
-    loadCellLastDataMs = millis();
-    Serial.printf("OK. Offset = %ld. Place known weight, then send CALIBRATE:<kg>.\n",
-                  loadCell.getTareOffset());
+    _loadCellTareOffset  = offset;
+    _loadCellOffsetKnown = true;
+
+    // Refresh the cached reading with the new zero point.
+    loadCellCommandWait(F("get-weight"), "WEIGHT_KG:", 800);
+    Serial.printf("[LOADCELL] tare offset restored: %ld\n", offset);
 }
 
-// Fill the moving-average dataset with fresh conversions, but never hang if
-// the HX711 stops responding (HX711_ADC's own refreshDataSet() is unbounded).
-static bool loadCellRefreshDataSet(uint32_t timeoutMs) {
-    int      remaining = loadCell.getSamplesInUse() + 2;   // + ignore-high/low slots
-    uint32_t start     = millis();
-
-    while (remaining > 0) {
-        if (loadCellUpdateSafe()) {
-            loadCellKg         = loadCell.getData();
-            loadCellLastDataMs = millis();
-            remaining--;
-        }
-        if ((millis() - start) > timeoutMs) return false;
-        delay(1);
+void tareLoadCell() {
+    if (!loadCellReady()) {
+        Serial.println(F("[LOADCELL] Uno link not ready - tare aborted."));
+        return;
     }
-    return true;
+
+    Serial.print(F("Taring (Uno)... "));
+    String value;
+    if (!loadCellCommandWait(F("tare"), "TARE:OK", LOADCELL_TARE_TIMEOUT_MS, &value)) {
+        Serial.printf("FAILED (%s)\n", value.length() ? value.c_str() : "timeout");
+        Serial.println(F("  Check the Uno link and the HX711 wiring."));
+        return;
+    }
+
+    // Sync the offset (the Uno also sent it right after TARE:OK) and weight.
+    String offsetValue;
+    if (loadCellCommandWait(F("offset:get"), "TARE_OFFSET:", 800, &offsetValue)) {
+        _loadCellTareOffset  = offsetValue.toInt();
+        _loadCellOffsetKnown = true;
+    }
+    loadCellCommandWait(F("get-weight"), "WEIGHT_KG:", 800);
+
+    Serial.printf("OK. Offset = %ld. Place known weight, then send CALIBRATE:<kg>.\n",
+                  _loadCellTareOffset);
+}
+
+void setCalibrationFactor(float factor) {
+    if (!isfinite(factor) || fabsf(factor) < 1e-6f || fabsf(factor) > 1e9f) {
+        Serial.println(F("Invalid factor (must be finite and non-zero)."));
+        return;
+    }
+
+    const String cmd = "factor:" + String(factor, 6);
+    String value;
+    if (!loadCellCommandWait(cmd, "CAL_FACTOR_SET:", 900, &value)) {
+        Serial.println(F("Failed to set the factor on the Uno."));
+        return;
+    }
+    Serial.printf("Factor set and saved on the Uno: %.6f counts/g\n", _loadCellFactor);
+}
+
+void clearCalibration() {
+    if (!loadCellCommandWait(F("reset-cal"), "CAL_FACTOR:", 900)) {
+        Serial.println(F("Failed to reset calibration on the Uno."));
+        return;
+    }
+    Serial.printf("Stored calibration cleared. Default factor active on the Uno: %.6f\n",
+                  _loadCellFactor);
 }
 
 // Run calibration against a known weight in KG.
-// Step 1: send TARE         (empty scale)
+// Step 1: TARE (empty scale)  — from the HMI or the bench prompt
 // Step 2: place known weight
-// Step 3: send CALIBRATE:<kg>
-// The computed factor is saved to NVS and applied immediately.
+// Step 3: CALIBRATE:<kg>
+// The Uno computes and persists the factor; this side only forwards it.
 void calibrateLoadCell(float known_kg) {
     if (!(known_kg > 0.0f)) {
         Serial.println(F("Calibration weight must be greater than 0."));
         return;
     }
     if (!loadCellReady()) {
-        Serial.println(F("HX711 not ready - calibration aborted."));
+        Serial.println(F("Uno link not ready - calibration aborted."));
         return;
     }
 
-    Serial.printf("Measuring %.3f kg reference...\n", known_kg);
-
-    // Keep the previous factor so a failed calibration can be rolled back
-    float oldFactor = loadCell.getCalFactor();
-
-    if (!loadCellRefreshDataSet(3000)) {             // bounded refill of the filter
-        Serial.println(F("Calibration FAILED: HX711 stopped responding."));
+    const long grams = (long)lroundf(known_kg * 1000.0f);
+    if (grams <= 0) {
+        Serial.println(F("Calibration weight too small."));
         return;
     }
-    float factor = loadCell.getNewCalibration(known_kg);   // also applies it
 
-    if (!loadCellFactorValid(factor)) {
-        loadCell.setCalFactor(oldFactor);
-        Serial.println(F("Calibration FAILED: no load detected / invalid reading."));
+    Serial.printf("Calibrating %.3f kg (%ld g) on the Uno...\n", known_kg, grams);
+
+    const String cmd = "calibrate:" + String(grams);
+    String value;
+    if (!loadCellCommandWait(cmd, "CALIBRATION:COMPLETE",
+                             LOADCELL_CAL_TIMEOUT_MS, &value)) {
+        Serial.printf("Calibration FAILED (%s)\n",
+                      value.length() ? value.c_str() : "timeout");
         Serial.println(F("  Check that the weight is on the platform and the HX711 is wired."));
         return;
     }
 
-    loadCellKg         = loadCell.getData();
-    loadCellLastDataMs = millis();
-    loadCellSaveFactor(factor);                      // persist across reboots
+    loadCellCommandWait(F("get-weight"), "WEIGHT_KG:", 800);
 
-    Serial.println(F("--- Calibration complete ---"));
-    Serial.printf("Calibration factor: %.6f\n", factor);
-    Serial.printf("Reading now       : %.3f kg\n", loadCellKg);
-    Serial.println(F("Factor saved to NVS. Will be restored on next power-up."));
+    Serial.println(F("--- Calibration complete (stored on the Uno) ---"));
+    Serial.printf("Calibration factor: %.6f counts/g\n", _loadCellFactor);
+    Serial.printf("Reading now       : %.3f kg\n", readLoadCell());
 }
 
-// ------------------------------------------------------------
-// Bench serial interface
-// ------------------------------------------------------------
+// ── Bench serial interface ───────────────────────────────────────────────────
 void loadCellPrintWeight() {
     if (!loadCellReady()) {
-        Serial.println(F("HX711 not ready - no reading."));
+        Serial.println(F("No fresh weight - Uno link not ready."));
         return;
     }
     float kg = readLoadCell();
@@ -403,41 +503,61 @@ void loadCellPrintWeight() {
 }
 
 void loadCellPrintStatus() {
-    Serial.println(F("--- LOAD CELL STATUS ---"));
-    Serial.printf("HX711 ready       : %s\n", loadCellReady() ? "yes" : "no");
-    Serial.printf("Calibration factor: %.6f\n", getCalibrationFactor());
-    Serial.printf("Tare offset       : %ld\n", loadCell.getTareOffset());
-    Serial.printf("Sampling rate     : %.1f SPS\n", loadCell.getSPS());
-    Serial.printf("Stream            : %s\n", loadCellStreamEnabled ? "ON" : "OFF");
-    Serial.printf("Interval          : %lu ms\n", (unsigned long)loadCellPrintIntervalMs);
+    Serial.println(F("--- LOAD CELL STATUS (remote Arduino Uno) ---"));
+    Serial.printf("Uno link          : %s\n", _loadCellLinkUp ? "UP" : "NO PING");
+    Serial.printf("Uno replies       : %s\n", loadCellReady() ? "yes" : "no");
+    Serial.printf("Calibration factor: %.6f counts/g\n", _loadCellFactor);
+    Serial.printf("Tare offset       : %ld%s\n", _loadCellTareOffset,
+                  _loadCellOffsetKnown ? "" : " (unknown)");
+    if (loadCellLastDataMs != 0) {
+        Serial.printf("Last frame        : %lu ms ago\n",
+                      (unsigned long)(millis() - loadCellLastDataMs));
+    }
     if (loadCellReady()) {
-        // getData() = (smoothed raw - tareOffset) / calFactor, so multiplying
-        // it back by the factor gives the signed raw count change. If weight
-        // reads 0 while this is non-zero, the factor sign is wrong or the
-        // platform was not tared.
-        float kgRaw = loadCell.getData();
-        Serial.printf("Raw counts        : %.0f\n", kgRaw * loadCell.getCalFactor());
-        Serial.printf("Weight (raw)      : %.3f kg\n", kgRaw);
+        Serial.printf("Weight (raw)      : %.3f kg\n", loadCellKg);
         Serial.printf("Weight (clamped)  : %.3f kg\n", readLoadCell());
     }
-    Serial.println(F("------------------------"));
+    Serial.printf("Stream            : %s\n", loadCellStreamEnabled ? "ON" : "OFF");
+    Serial.printf("Interval          : %lu ms\n", (unsigned long)loadCellPrintIntervalMs);
+    Serial.println(F("--------------------------------------------"));
 }
 
 void loadCellPrintHelp() {
     Serial.println();
-    Serial.println(F("=== 200 kg Load Cell (HX711_ADC) - command list ==="));
+    Serial.println(F("=== Load Cell (remote Arduino Uno) — command list ==="));
     Serial.println(F("  HELP                 this list"));
     Serial.println(F("  TARE                 zero with an empty platform"));
     Serial.println(F("  CALIBRATE:<kg>       calibrate with a known weight"));
     Serial.println(F("  READ                 print one reading"));
-    Serial.println(F("  STATUS               show factor / state / weight"));
-    Serial.println(F("  FACTOR               show the active factor"));
-    Serial.println(F("  FACTOR:<value>       set factor manually and save"));
-    Serial.println(F("  RESET_CAL            clear stored calibration"));
+    Serial.println(F("  STATUS               link / factor / weight"));
+    Serial.println(F("  FACTOR               show the active factor (counts/g)"));
+    Serial.println(F("  FACTOR:<value>       set factor manually and save on the Uno"));
+    Serial.println(F("  RESET_CAL            clear stored calibration on the Uno"));
     Serial.println(F("  STREAM:ON | OFF      periodic weight output"));
     Serial.println(F("  INTERVAL:<ms>        periodic output period"));
-    Serial.println(F("==================================================="));
+    Serial.println(F("  UNO:<command>        send a raw line to the Uno"));
+    Serial.println(F("====================================================="));
     Serial.println();
+}
+
+// Bench-only passthrough: send a raw protocol line and dump the replies.
+static void loadCellPassThrough(String cmd) {
+    cmd.trim();
+    if (cmd.length() == 0) {
+        Serial.println(F("Usage: UNO:<command>   e.g. UNO:status"));
+        return;
+    }
+
+    loadCellFlushInput();
+    _loadCellLogAllLines = true;
+    loadCellSend(cmd);
+
+    const uint32_t start = millis();
+    while ((millis() - start) < 800UL) {
+        loadCellPollSerial();
+        delay(1);
+    }
+    _loadCellLogAllLines = false;
 }
 
 void loadCellHandleCommand(String line) {
@@ -467,20 +587,14 @@ void loadCellHandleCommand(String line) {
         loadCellPrintStatus();
 
     } else if (line.equalsIgnoreCase("FACTOR")) {
-        Serial.printf("Calibration factor: %.6f\n", getCalibrationFactor());
+        Serial.printf("Calibration factor: %.6f counts/g\n", getCalibrationFactor());
 
     } else if (line.startsWith(F("FACTOR:"))) {
         float f = line.substring(7).toFloat();
-        if (!loadCellFactorValid(f)) {
-            Serial.println(F("Invalid factor. Usage: FACTOR:<value>  (e.g. FACTOR:420.5)"));
-            return;
-        }
         setCalibrationFactor(f);
-        Serial.printf("Factor set and saved: %.6f\n", f);
 
     } else if (line.equalsIgnoreCase("RESET_CAL")) {
         clearCalibration();
-        Serial.println(F("Stored calibration cleared. Default factor active."));
 
     } else if (line.startsWith(F("STREAM:"))) {
         String arg = line.substring(7);
@@ -503,6 +617,9 @@ void loadCellHandleCommand(String line) {
         }
         loadCellPrintIntervalMs = (uint32_t)ms;
         Serial.printf("Interval set to %lu ms.\n", (unsigned long)loadCellPrintIntervalMs);
+
+    } else if (line.startsWith(F("UNO:"))) {
+        loadCellPassThrough(line.substring(4));
 
     } else {
         Serial.printf("Unknown command: %s\n", line.c_str());

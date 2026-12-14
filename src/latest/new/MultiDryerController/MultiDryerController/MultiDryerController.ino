@@ -78,15 +78,15 @@ void setup() {
   pinMode(SSR3_PIN, OUTPUT); digitalWrite(SSR3_PIN, LOW);
   pinMode(SSR4_PIN, OUTPUT); digitalWrite(SSR4_PIN, LOW);
 
-  // Load cell FIRST, before Wi-Fi/ESP-NOW. HX711_ADC bit-bangs the 24-bit
-  // read, and the radio should not be running while the converter is being
-  // brought up. This also matches the proven standalone 200 kg sketch.
+  // Load cell link FIRST: UART2 to the Arduino Uno that owns the HX711.
+  // initLoadCell() only brings up the serial link and verifies the Uno with a
+  // ping — the Uno does all HX711 polling, tare and calibration locally.
   //
   // The controller tares itself below on a cold boot when no session was
   // restored. The HMI no longer sends a boot-time TARE: doing so could zero
   // out product already on the platform and corrupt the water-loss reference.
   // TARE from the HMI diagnostics screen still works normally after boot.
-  initLoadCell();   // HX711 weight sensor (DOUT=33, SCK=32)
+  initLoadCell();   // remote HX711 on Arduino Uno (UART2 GPIO16/17)
   loadCellPrintHelp();
   initSHT31();      // temperature/humidity (I2C 21/22)
   initPID();        // PTC heater temperature control (starts in MANUAL = off)
@@ -104,8 +104,8 @@ void setup() {
 }
 
 void loop() {
-  // HX711: keep conversions flowing — HX711_ADC needs one update() per pass.
-  // readLoadCell() elsewhere is a cheap non-blocking lookup (no HX711 I/O).
+  // Load cell link: services UART2 and requests a new weight frame from the
+  // Uno every 150 ms. readLoadCell() elsewhere is a cheap cache lookup.
   updateLoadCell();
 
   // Non-blocking SHT31 read state machine — call every iteration

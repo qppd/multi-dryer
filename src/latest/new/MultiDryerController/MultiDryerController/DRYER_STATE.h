@@ -56,9 +56,10 @@
 
 // ── Session persistence (NVS) ────────────────────────────────────────────────
 // Lets a drying session survive a controller reboot / watchdog reset:
-//   - initial weight AND the HX711 raw offset (the zero reference) are saved,
-//     so weight/water-loss keep meaning even after a full power cycle, where
-//     the HX711 offset drifts. On restore the offset is re-applied (no re-tare).
+//   - initial weight AND the load-cell zero reference (the HX711 tare offset
+//     reported by the Arduino Uno) are saved, so weight/water-loss keep meaning
+//     even after a full power cycle, where the offset can drift. On restore the
+//     offset is pushed back to the Uno (no re-tare).
 //   - elapsed runtime, water-loss target and temperature setpoint are restored.
 //   - An active session (DRYING/PAUSED) resumes automatically on boot;
 //     DRYING re-enables the PID. TARE/CALIBRATE are blocked while a session is
@@ -544,7 +545,9 @@ static void saveDryingSession(uint8_t state) {
     prefs.putULong("runMs", _runMs);
     prefs.putFloat("wlTgt", _waterLossTarget);
     prefs.putFloat("setpt", (float)TEMPERATURE_SETPOINT);
-    prefs.putLong("hxoff", (int64_t)loadCellGetOffset());   // zero reference
+    if (loadCellOffsetKnown()) {
+        prefs.putLong("hxoff", (int64_t)loadCellGetOffset());   // zero reference
+    }
     // RH fallback state — kept so a reboot mid-fallback keeps the estimate and
     // the HMI mode instead of silently reverting to a stale load-cell value.
     prefs.putBool("rhFb", _rhFallback);
@@ -603,8 +606,17 @@ static void restoreDryingSession() {
     float    savedRhProg = prefs.getFloat("rhProg", 0.0f);
     float    savedRhWl   = prefs.getFloat("rhWl", 0.0f);
     uint32_t savedEdt    = prefs.getULong("edt", 0);
-    loadCellSetOffset((long)prefs.getLong("hxoff", 0));   // re-apply zero reference
+    // The zero reference lives on the Uno now, but mirror it in the session so
+    // a restore still works if the Uno was re-flashed / replaced. Only apply a
+    // value that was actually saved: a missing key would otherwise zero the
+    // offset and destroy the stored calibration reference.
+    bool     haveOffset  = prefs.isKey("hxoff");
+    long     savedOffset = (long)prefs.getLong("hxoff", 0);
     prefs.end();
+
+    if (haveOffset) {
+        loadCellSetOffset(savedOffset);   // re-apply zero reference
+    }
 
     // A saved reference that is too small cannot produce a meaningful loss %.
     // Discard it — unless the session was explicitly in RH fallback, where no

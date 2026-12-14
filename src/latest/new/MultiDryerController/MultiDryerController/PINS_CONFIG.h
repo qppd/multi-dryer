@@ -35,18 +35,21 @@
 #endif
 
 // =========================
-// HX711 Load Cell
+// Load Cell link (Arduino Uno)
 // =========================
-// DT/DOUT is an output from the HX711 and an input to the ESP32.
-// SCK must be a clean digital output.
-// (GPIO 35 also works and is input-only; GPIO 33 is what the proven
-//  200 kg / HX711_ADC bench setup uses.)
-#ifndef LOADCELL_DOUT_PIN
-#define LOADCELL_DOUT_PIN 33
+// The HX711 is read, tared and calibrated by a dedicated Arduino Uno
+// (src/latest/new/MultiDryerUno). The ESP32 only talks to it over UART2:
+//   ESP32 GPIO17 (TX2) -> Uno D8 (SoftwareSerial RX)
+//   ESP32 GPIO16 (RX2) <- Uno D7 (SoftwareSerial TX)  [5 V -> divider -> 3V3]
+//   GND                <-> GND
+// GPIO16/17 are spare on the WROOM-32 DevKitC; do NOT use them on a WROVER
+// module (PSRAM). A common ground is required.
+#ifndef LOADCELL_UART_RX_PIN
+#define LOADCELL_UART_RX_PIN 16
 #endif
 
-#ifndef LOADCELL_SCK_PIN
-#define LOADCELL_SCK_PIN 32
+#ifndef LOADCELL_UART_TX_PIN
+#define LOADCELL_UART_TX_PIN 17
 #endif
 
 // =========================
@@ -54,7 +57,7 @@
 // =========================
 // SHT31 temperature/humidity sensor (I2C) — temperature feedback for PID control.
 // NOTE: this is the ONLY I2C device. The controller ⇄ HMI link is ESP-NOW only
-// (wireless) — no wired comms (no UART, no HMI I2C) are used.
+// (wireless). UART2 (GPIO16/17 above) is dedicated to the Uno load-cell node.
 #ifndef SHT31_SDA_PIN
 #define SHT31_SDA_PIN 21
 #endif
@@ -63,8 +66,8 @@
 #define SHT31_SCL_PIN 22
 #endif
 
-// Spare digital: GPIO 13, 16, 17, 18, 19, 23 (16/17 = WROOM-32 only — do NOT
-// use on WROVER modules, where they are PSRAM).
+// Spare digital: GPIO 13, 18, 19, 23.
 // Spare input-only (future analog, ADC1/WiFi-safe): GPIO 34, 35, 36, 39.
+// GPIO 16/17 are reserved for the Uno load-cell UART2 (see above).
 
 #endif // PINS_CONFIG_H
