@@ -16,9 +16,10 @@ each phase depends on the previous one. Tick boxes as you pass each check.
 - [ ] **0.3** Power rails separated: 220 VAC side never adjacent to signal wires (< 6 mm rule).
 - [ ] **0.4** Fuses fitted on every AC branch (10 A heater / 2 A / 2 A fans).
 - [ ] **0.5** Thermal cutoff wired **in series with the PTC heater** branch.
-- [ ] **0.6** Load cells (4 × 50 kg) wired as a summed full-bridge — each cell Red→E+, Black→E−, Green→A+, White→A−, Shield→GND; all E+/E−/A+/A− paralleled into the one HX711 channel.
+- [ ] **0.6** Load cells (4 × 50 kg) wired as a summed full-bridge — each cell Red→E+, Black→E−, Green→A+, White→A−, Shield→GND; all E+/E−/A+/A− paralleled into the one HX711 channel on the **Arduino Uno**.
 - [ ] **0.7** SHT31 on the I2C bus: SDA→21, SCL→22, VIN→3V3, GND→GND; firmware auto-detects **0x44 or 0x45** (ADDR tied HIGH).
-- [ ] **0.8** Bench meter / clamp meter ready for AC-side output checks.
+- [ ] **0.8** Arduino Uno wired: HX711 DT→D4, SCK→D5, VCC→5V; ESP32 UART2 GPIO17 → Uno D8 (TX), Uno D7 → ESP32 GPIO16 via 1k/2k divider; common GND.
+- [ ] **0.9** Bench meter / clamp meter ready for AC-side output checks.
 
 ---
 
@@ -29,7 +30,7 @@ each phase depends on the previous one. Tick boxes as you pass each check.
 ### 1.1 Boot test
 - [ ] **1.1a** Flash the controller sketch (`src/MultiDryerController`).
 - [ ] **1.1b** Open the serial monitor (115200) — board boots normally: **no download-mode loop, no crash/reboot**.
-- [ ] **1.1c** Boot banner appears in order: pins → SHT31 → load cell → PID → drying → ESP-NOW.
+- [ ] **1.1c** Boot banner appears in order: pins → load cell (Uno) → SHT31 → PID → drying → ESP-NOW.
 
 ### 1.2 Fail-safe test
 - [ ] **1.2a** After boot, measure each SSR input — must read **LOW** (firmware forces pins LOW at the top of `setup()`).
@@ -37,14 +38,15 @@ each phase depends on the previous one. Tick boxes as you pass each check.
 - [ ] **1.2c** Firmware forces SSR pins LOW first thing in `setup()` — verify no HIGH glitch on populated SSR pins GPIO 25/26/27.
 
 ### 1.3 Flash test (with peripherals attached)
-- [ ] **1.3a** `esptool.py chip-id` / Arduino upload **succeeds** with SSRs + HX711 + SHT31 all connected (proves no strapping pin is loaded down).
+- [ ] **1.3a** `esptool.py chip-id` / Arduino upload **succeeds** with SSRs + Uno + SHT31 all connected (proves no strapping pin is loaded down).
 - [ ] **1.3b** Repeat upload 3× — no download-mode traps.
 
 ### 1.4 Sensor tests
 - [ ] **1.4a** SHT31: serial shows `[SHT31] Sensor ready at 0x44` (or `0x45`) and plausible temp (~room temp) / humidity.
 - [ ] **1.4b** SHT31 detection: `[STATUS]` line shows `sht=0x44` / `sht=0x45` (not `sht=MISSING`) over a 2-minute window.
-- [ ] **1.4c** Load cell: `TARE` via the HMI or serial command → weight ≈ 0.000 kg.
-- [ ] **1.4d** Load cell: `CALIBRATE:<kg>` with a known weight → reading tracks within ±2%.
+- [ ] **1.4c** Arduino Uno link: `[LOADCELL] Uno link ready.` and `[LOADCELL] first reading X.XXX kg`.
+- [ ] **1.4d** Load cell: `TARE` via the HMI or serial command → weight ≈ 0.000 kg.
+- [ ] **1.4e** Load cell: `CALIBRATE:<kg>` with a known weight → reading tracks within ±2%.
 
 ---
 
@@ -115,7 +117,7 @@ each phase depends on the previous one. Tick boxes as you pass each check.
 | Board stuck in download mode / won't boot | A strapping pin loaded down (0/2/4/5/12/15) | Check wiring on strapping pins; remove pull-ups |
 | SSR clicks at power-on | GPIO 14 used as an output (PWM burst at boot) | Move to a clean GPIO; never use GPIO 14 |
 | No SHT31 data | Wrong pins, wiring, or sensor unpowered | Check SDA/SCL (21/22), 3V3/GND; read the `[SHT31] I2C scan:` output — firmware auto-tries 0x44/0x45 |
-| Weight reads garbage / floats | HX711 offset drift or floating DOUT | `TARE`; ensure HX711 powered; check DOUT/SCK |
+| Weight reads garbage / floats | HX711 offset drift or floating DOUT | `TARE`; ensure HX711 powered; check DOUT/SCK; check Uno UART2 divider |
 | No status packets on HMI | Peer MACs not set / channel mismatch | Complete §2.4; both on channel 1 |
 | Heater never on | Setpoint 0 / SHT31 lost (vent guard) | Send `SET_TEMPERATURE`; check sensor |
 | Session resurrects as DRYING after completion | Old NVS session marker | Press STOP after COMPLETE; clear NVS if needed |

@@ -27,9 +27,9 @@ Systematic fixes for the most common Multi Dryer problems. Each section follows
 ### 1.2 The pairing procedure (one-time)
 
 1. Boot the controller → copy `[ESP-NOW] Controller MAC (copy to HMI CONTROLLER_PEER_MAC): XX:…`.
-2. Paste it into `CONTROLLER_PEER_MAC` in `src/latest/new/MultiDryerHMI/serial_protocol.cpp`, re-flash the HMI.
+2. Paste it into `CONTROLLER_PEER_MAC` in `src/MultiDryerHMI/serial_protocol.cpp`, re-flash the HMI.
 3. Boot the HMI → copy `[HMI] HMI MAC (paste into controller HMI_PEER_MAC): XX:…` (also printed early as `[HMI] MAC (factory)`).
-4. Paste it into `HMI_PEER_MAC` in `src/latest/new/MultiDryerController/MultiDryerController/espnow_link.h`, re-flash the controller.
+4. Paste it into `HMI_PEER_MAC` in `src/MultiDryerController/MultiDryerController/espnow_link.h`, re-flash the controller.
 
 The checked-in firmware already has one bench pair's MACs — replace both when
 flashing different boards.
@@ -79,7 +79,7 @@ lost, the heater can never run at full power.
 | Random resets during operation | Brown-out (5 V rail too weak) or WiFi current spikes | 12 V→5 V buck ≥ 3 A; add bulk capacitance on the 5 V rail |
 
 **Diagnose:** open the serial monitor at 115200 — the boot banner order is
-pins → SHT31 → load cell → PID → drying → ESP-NOW. Whichever line is missing/
+pins → load cell (Uno) → SHT31 → PID → drying → ESP-NOW. Whichever line is missing/
 crashing identifies the failing module.
 
 ---
@@ -88,8 +88,9 @@ crashing identifies the failing module.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `WARNING: HX711 not responding!` | Wiring / power / DOUT floating | Check DOUT=33, SCK=32, VCC, GND; HX711 must be powered before the ready timeout can pass |
-| Weight reads 0.000 always | Sensor not ready → display read returns 0; the state machine holds the last valid sample and raises `FLAG_LOADCELL_FAULT` after 5 s | Check wiring; watch for the "no conversions — power-cycling HX711" print |
+| `WARNING: HX711 not responding!` at Uno boot | Wiring / power / DOUT floating | Check DOUT=D4, SCK=D5, VCC=5V, GND on Uno; HX711 must be powered before the ready timeout can pass |
+| `[LOADCELL] WARNING: no PONG from the Uno.` | UART2 link down (Uno not flashed, divider wrong, no common GND) | Verify ESP32 GPIO17 → Uno D8, Uno D7 → GPIO16 via 1k/2k divider, common GND; flash `MultiDryerUno.ino` |
+| HMI weight reads 0.000 always | Sensor not ready → display read returns 0; the state machine holds the last valid sample and raises `FLAG_LOADCELL_FAULT` after 5 s | Check wiring; watch for the "no conversions — power-cycling HX711" print on Uno |
 | HMI shows **RH FALLBACK** and `~` estimates | Five consecutive `0.00 kg` readings, or a load-cell fault/implausible jump — the controller switched to RH-based monitoring (drying continues, auto-complete disabled) | Fix the scale; the controller returns to `LOADCELL` after 10 valid readings. See [`rh-fallback.md`](rh-fallback.md) |
 | Started with the scale disconnected | Fallback START is allowed with no usable weight (`initW = 0`); the first recovered weight becomes the new reference and water loss restarts at 0 % | Reconnect and confirm recovery; STOP/START normally if you need a clean weight baseline |
 | Weight is negative | Noise clamp or wrong factor sign | `readLoadCell()` clamps negatives to 0; re-calibrate |
@@ -142,7 +143,7 @@ Full procedure: [`calibration-guide.md`](calibration-guide.md).
 Before reporting an issue, capture:
 
 1. **Controller serial** (115200) — last 100 lines: boot banner, `[STATUS]` lines,
-   `[ESP-NOW]` errors, `[DRYER]` transitions.
+   `[ESP-NOW]` errors, `[DRYER]` transitions, `[LOADCELL]` link status.
 2. **HMI serial** — pairing prints, send failures.
 3. **HMI dashboard state** — current `DSTATE`, flags, temp/humidity/weight.
 4. **What changed** — new wiring, new firmware, mechanical change, power event.

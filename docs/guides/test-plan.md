@@ -2,7 +2,8 @@
 
 Verification strategy for the firmware: **host-side unit tests** for pure logic
 (protocol + state machine), **command-handler tests** for the ESP-NOW edge cases,
-and **HMI screen checks**. Hardware bring-up is covered separately by
+**UART2 link tests** for the Arduino Uno load-cell node, and **HMI screen checks**.
+Hardware bring-up is covered separately by
 [`bring-up-checklist.md`](bring-up-checklist.md) — this plan is the software layer
 that runs *before and alongside* it.
 
@@ -23,6 +24,7 @@ that runs *before and alongside* it.
 |---|---|---|---|
 | **Unit (host)** | Protocol structs/checksum, state machine transitions & math | Native build with stubs (`Serial`, `millis()`, `Preferences`, `scale`) | Every commit touching the shared header or state machine |
 | **Command handler (host)** | `handleCmd` gating, ring buffer, arbitration | Same harness, fake `getDryerState()`/`startPID()` | Same |
+| **UART2 link (host)** | Line parser, blocking waits, timeout recovery | Same harness, fake `Serial2` + Uno simulator | Every change to `LOADCELL_CONFIG.h` |
 | **HMI screen (visual)** | Every screen renders, navigation works, preset manager CRUD | Headless renderer (local `sim/`) + on-device | After any UI change; on-device at bring-up |
 | **Hardware (bench)** | Boot, fail-safe, sensors, outputs, PID, thermal | Real rig | [`bring-up-checklist.md`](bring-up-checklist.md) |
 
@@ -48,9 +50,9 @@ at your peril: struct sizes mismatch and every packet is rejected).
 
 ## 3. Unit Tests — State Machine (`DRYER_STATE.h`)
 
-Host harness with stubs: `millis()` returns a scripted clock, `readLoadCell()`
-returns a scripted weight, `Preferences` backed by a RAM map, `Serial` a no-op
-logger. Drive `updateDrying()` at 1 Hz by advancing the clock.
+Host harness with stubs: `millis()` returns a scripted clock, `readLoadCell()`/
+`updateLoadCell()` return a scripted weight, `Preferences` backed by a RAM map,
+`Serial` a no-op logger. Drive `updateDrying()` at 1 Hz by advancing the clock.
 
 ### 3.1 Transitions
 
@@ -123,7 +125,28 @@ describe the same rules at the C++ level.
 
 ---
 
-## 4. Command-Handler Tests (`espnow_link.h` `handleCmd`)
+## 4. UART2 Load-Cell Link Tests (`LOADCELL_CONFIG.h`)
+
+Host harness with fake `Serial2` and a simulated Uno that replies with the
+line-oriented protocol (`WEIGHT_KG:`, `PONG`, `TARE:OK`, `CALIBRATION:COMPLETE`,
+etc.).
+
+| ID | Test | Procedure | Expected |
+|---|---|---|---|
+| U1 | Handshake at boot | `initLoadCell()` sends `ping`, expects `PONG` | Link marked UP after PONG, factor/offset requested |
+| U2 | Polling cadence | Loop calls `updateLoadCell()`; `get-weight` every 150 ms | Request sent at interval; response parsed into `loadCellKg` |
+| U3 | Tare round-trip | Call `tareLoadCell()` → sends `tare`, waits `TARE:OK`, then `offset:get` | Returns true, `_loadCellTareOffset` updated, fresh weight requested |
+| U4 | Calibrate round-trip | Call `calibrateLoadCell(2.5)` → sends `calibrate:2500`, waits `CALIBRATION:COMPLETE` | Returns true, `_loadCellFactor` updated, fresh weight requested |
+| U5 | Missing reply timeout | Uno stops replying; `updateLoadCell()` retries after `LOADCELL_RESPONSE_TIMEOUT_MS` | New `get-weight` sent after timeout; no deadlock |
+| U6 | Link recovery | Link down at boot, Uno comes up later → periodic `ping` → PONG received | `_loadCellLinkUp` becomes true, factor/offset re-requested |
+| U7 | Stream mode | `STREAM:ON` + `INTERVAL:500` → periodic `WEIGHT_KG:` from Uno | Controller echoes or logs according to `loadCellStreamEnabled` |
+| U8 | Factor set/read | `factor:<f>` → `CAL_FACTOR_SET:<f>`; `factor:get` → `CAL_FACTOR:<f>` | Factor mirrored and persisted on Uno EEPROM |
+| U9 | Offset restore | `offset:set:<n>` after session restore → `OFFSET:OK` | Zero reference pushed to Uno; fresh weight read |
+| U10 | Bench passthrough | `UNO:status` from serial → forwarded to Uno, replies logged | No state corruption; lines printed to USB console |
+
+---
+
+## 5. Command-Handler Tests (`espnow_link.h` `handleCmd`)
 
 Host harness with fake `getDryerState()` and spy `startPID()/stopPID()`/SSR flags.
 
@@ -141,9 +164,9 @@ Host harness with fake `getDryerState()` and spy `startPID()/stopPID()`/SSR flag
 
 ---
 
-## 5. HMI Screen Checks
+## 6. HMI Screen Checks
 
-### 5.1 Automated (headless renderer — local `sim/`)
+### 6.1 Automated (headless renderer — local `sim/`)
 
 Rebuild the renderer and regenerate `docs/ui/*.png` after UI changes; visually
 diff the outputs against the committed previews.
@@ -159,7 +182,7 @@ diff the outputs against the committed previews.
 | H7 | HOW TO USE | Opens from dashboard, 10 step cards, back arrow returns |
 | H8 | RH fallback display | Force fallback: water loss shows `~xx.x%` in yellow, EDT shows `EDT~`, weight shows `FAULT`, diagnostics shows `RH FALLBACK` + RH status |
 
-### 5.2 On-device (at bring-up, after `bring-up-checklist.md` §2.4 pairing)
+### 6.2 On-device (at bring-up, after `bring-up-checklist.md` §2.4 pairing)
 
 - Every nav path: Dashboard ⇄ Control ⇄ Analytics ⇄ Diagnostics, Dashboard → HOW TO USE → back.
 - Preset lifecycle: add → appears in row → tap applies temp + water-loss on the
@@ -167,19 +190,20 @@ diff the outputs against the committed previews.
 - Optimistic UI: button press gives instant feedback; the 1 Hz status packet
   corrects it within a second.
 - Completion popup appears when the controller auto-completes.
-- **RH fallback:** unplug the HX711 mid-session → after ~5 s the dashboard shows
+- **RH fallback:** unplug the HX711 / Uno mid-session → after ~5 s the dashboard shows
   `RH FALLBACK`, `~xx.x%`, `EDT~`, weight `FAULT`; heater/fans keep running; no
   completion popup. Reconnect after ~10 s → mode returns to `LOADCELL`. See
   [`rh-fallback.md`](rh-fallback.md) §8.3.
 
 ---
 
-## 6. Regression Rules
+## 7. Regression Rules
 
 - **After any change** to `espnow_protocol.h` in either folder: run P1–P8 **and**
   the `diff` (P8) — the copies must stay identical.
 - **After any change** to `DRYER_STATE.h` / `espnow_link.h`: run the full unit
   suite (S, W, R, N, C).
+- **After any change** to `LOADCELL_CONFIG.h`: run U1–U10.
 - **After any HMI screen change**: regenerate screenshots (H1–H7) and re-run the
   on-device nav check at next flash.
 - Report results in the commit message or PR — the bring-up checklist §6.4 records

@@ -4,7 +4,7 @@ How to use the touchscreen HMI (ESP32-S3 + 7″ display, LVGL). The HMI is the
 **face** of the Multi Dryer — the controller makes all control decisions; the
 HMI sends commands over ESP-NOW and displays what the controller reports.
 
-> Implementation: [`src/latest/new/MultiDryerHMI/`](../../src/latest/new/MultiDryerHMI/) ·
+> Implementation: [`src/MultiDryerHMI/`](../../src/MultiDryerHMI/) ·
 > Protocol: [`../api/espnow-protocol.md`](../api/espnow-protocol.md)
 
 ---
@@ -26,11 +26,11 @@ dashboard/control area.
 
 ## 1. Boot Screen
 
-- Splash with the **Multi-Purpose Dryer** branding, subtitle *"Smart Drying System"*.
-- Shows `Initializing...` while the HMI boots and sends its boot-time **TARE**
-  to the controller, then auto-advances to the **Dashboard**.
+- Splash with the **Multi-Purpose Dryer** branding, subtitle *\"Smart Drying System\"*.
+- Shows `Initializing...` while the HMI boots and sends a status request to the controller, then auto-advances to the **Dashboard**.
 - If the controller never answers, the dashboard shows stale/`--` values — see
   the [troubleshooting guide](troubleshooting.md) §1.
+- **No TARE is sent at boot** — the controller handles tare on its own when no session is active.
 
 ---
 
@@ -114,10 +114,12 @@ selected. Each tap sends `SET_TEMPERATURE` immediately (and persists to NVS on
 the controller). Range is clamped to **30–100 °C**.
 
 ### 3.3 Target Water Loss
+
 Slider (with % label) — sets the **auto-complete** target. The controller stops
 the session when this % is reached. 0% = auto-complete off.
 
 ### 3.4 Drying Mode / session buttons
+
 | Button | Sends | Visible when |
 |---|---|---|
 | ▶ **START** | `START_DRYING` | IDLE / COMPLETE |
@@ -162,6 +164,7 @@ cross-reboot history storage yet).
 ## 5. Diagnostics Screen
 
 ### 5.1 Sensor Status / I2C / System cards
+
 Live status:
 - **Sensor Status** — SHT31 temperature + humidity with an OK/error dot, load
   cell weight/status, PID state, and the **⟳ RUN SENSOR TEST** button.
@@ -177,6 +180,7 @@ Live status:
 > not measured by the current hardware.
 
 ### 5.2 ⚙ CALIBRATE SCALE (guided 3-step wizard)
+
 1. **Step 1** — Empty the scale and tap **TARE SCALE** (controller must be IDLE).
 2. **Step 2** — Set the known reference weight with `− / +` (defaults to **2.00 kg**).
 3. **Step 3** — Place the weight, then tap **CALIBRATE**.
@@ -184,6 +188,7 @@ Live status:
 → Full details: [`calibration-guide.md`](calibration-guide.md).
 
 ### 5.3 ⟳ RUN SENSOR TEST
+
 Lives in the **Sensor Status** card (`⟳ RUN SENSOR TEST`). Forces an immediate
 status packet (SHT31 + load cell read) — handy for confirming the link and
 sensors live.
@@ -225,7 +230,7 @@ unload/store → clean & maintain.
 | +/− (Custom) | `SET_TEMPERATURE` | Setpoint set + persisted |
 | Preset chip | `SET_TEMPERATURE` + `SET_WATER_LOSS` | Temperature and auto-complete target applied + persisted |
 | Slider | `SET_WATER_LOSS` | Auto-complete target set + persisted |
-| TARE / CALIBRATE | `TARE_SCALE` / `CALIBRATE_SCALE` | Only in IDLE; factor saved to NVS |
+| TARE / CALIBRATE | `TARE_SCALE` / `CALIBRATE_SCALE` | Only in IDLE; factor saved to Uno EEPROM, offset mirrored to NVS |
 
 ---
 

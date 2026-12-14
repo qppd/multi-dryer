@@ -9,14 +9,14 @@ Control-flow diagrams (Mermaid — renders on GitHub).
 ```mermaid
 flowchart TD
     A["Power on / reset"] --> B["setup()<br/>1. SSR pins forced LOW (fail-safe)"]
-    B --> C["2. initLoadCell() — HX711<br/>restore calibration factor from NVS"]
+    B --> C["2. initLoadCell() — UART2 to Arduino Uno<br/>restore calibration factor from Uno (9600 baud)"]
     C --> D["3. initSHT31() — I2C @100 kHz<br/>auto-detect 0x44 / 0x45<br/>(Adafruit_SHT31, soft reset)"]
     D --> E["4. initPID() — MANUAL (off)"]
     E --> F["5. initDrying() — restore<br/>session + config from NVS"]
     F --> G["6. initEspNow() — pair peer<br/>+ register callbacks"]
     G --> H{"Saved session?"}
     H -->|"PAUSED"| I["Stay PAUSED — all outputs off"]
-    H -->|"DRYING"| J["Resume DRYING — PID back on,<br/>HX711 offset re-applied"]
+    H -->|"DRYING"| J["Resume DRYING — PID back on,<br/>HX711 offset re-applied from NVS"]
     H -->|"none / COMPLETE"| K["IDLE — config restored<br/>(setpoint + water-loss target)"]
     I --> L["loop()"]
     J --> L
@@ -44,14 +44,14 @@ flowchart TD
 ```mermaid
 stateDiagram-v2
     [*] --> IDLE: boot — no saved session
-    [*] --> DRYING: boot — saved DRYING<br/>(PID back on)
-    [*] --> PAUSED: boot — saved PAUSED<br/>(all outputs off)
-    IDLE --> DRYING: START_DRYING<br/>(capture initial weight, PID on)
-    DRYING --> PAUSED: PAUSE_DRYING<br/>(all SSRs off, session saved)
-    PAUSED --> DRYING: RESUME_DRYING<br/>(PID back on)
-    DRYING --> COMPLETE: water loss ≥ target<br/>(auto — all SSRs off, session cleared)
+    [*] --> DRYING: boot — saved DRYING
+    [*] --> PAUSED: boot — saved PAUSED
+    IDLE --> DRYING: START_DRYING
+    DRYING --> PAUSED: PAUSE_DRYING
+    PAUSED --> DRYING: RESUME_DRYING
+    DRYING --> COMPLETE: water loss ≥ target
     COMPLETE --> IDLE: STOP_DRYING
-    COMPLETE --> DRYING: START_DRYING<br/>(fresh session)
+    COMPLETE --> DRYING: START_DRYING
     PAUSED --> IDLE: STOP_DRYING
     DRYING --> IDLE: STOP_DRYING / manual override
     IDLE --> IDLE: manual HEATER/FAN/EXHAUST
@@ -99,6 +99,50 @@ sequenceDiagram
     C->>S: handleCmd()
     S-->>C: effect (start/pause/…)
     C-->>H: status packet (1 Hz, corrects UI)
+```
+
+---
+
+## 6. Load Cell Node Protocol Flow (Controller → Uno)
+
+```mermaid
+sequenceDiagram
+    participant E as ESP32 Controller
+    participant U as Arduino Uno (HX711)
+
+    E->>U: "get-weight" every ~150 ms
+    U->>E: "WEIGHT_KG:<kg>" (3 decimals)
+
+    E->>U: "tare" (when HMI requests)
+    U->>E: "TARE:STARTED", "TARE:OK", "TARE_OFFSET:<n>"
+
+    E->>U: "calibrate:<grams>" (when HMI requests)
+    U->>E: "CALIBRATION:CALCULATING", "CALIBRATION:SUCCESS", "CAL_FACTOR:<f>", "EEPROM:SAVED", "CALIBRATION:COMPLETE"
+
+    E->>U: "factor:get" / "factor:<f>"
+    U->>E: "CAL_FACTOR:<f>" / "CAL_FACTOR_SET:<f>"
+
+    E->>U: "offset:get" / "offset:set:<n>"
+    U->>E: "TARE_OFFSET:<n>" / "OFFSET:OK"
+```
+
+---
+
+## 7. ESP-NOW Pairing Flow
+
+```mermaid
+sequenceDiagram
+    participant Serial1 as Controller Serial
+    participant Serial2 as HMI Serial
+    participant C as Controller
+    participant H as HMI
+
+    Serial1->>C: "[ESP-NOW] Controller MAC: XX:XX:XX:XX:XX:XX"
+    C->>H: (user pastes MAC into HMI CONTROLLER_PEER_MAC)
+    Serial2->>H: "[HMI] HMI MAC: YY:YY:YY:YY:YY:YY"
+    H->>C: (user pastes MAC into controller HMI_PEER_MAC)
+    C->>C: ESP-NOW add_peer OK
+    H->>H: ESP-NOW add_peer OK
 ```
 
 ---

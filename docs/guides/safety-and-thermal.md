@@ -73,6 +73,7 @@ ESP32 GPIO ── SSR input (+)      SSR input (−) ── GND
 ## 5. Firmware Safety
 
 ### 5.1 SHT31 vent guard (the critical rule)
+
 In `PID_CONFIG.h::pidCOMPUTE()` — if the temperature feedback is lost
 (`!sht31OK`) while the PID is in AUTOMATIC:
 
@@ -86,18 +87,32 @@ SSR4 (exhaust fan) = ON                          ← vent instead of heat
 clears on the HMI, and the status packet reflects the real SSR state.
 
 ### 5.2 Output limits & arbitration
+
 - PID output clamped 0–5000 (`SetOutputLimits`) — the SSR drive is binary
   (heat vs. vent), so this bounds the duty model.
 - Any **manual** HEATER/FAN/EXHAUST command **ends an active session first**
   (`espnow_link.h::handleCmd`) — manual and automatic control can never fight.
 
 ### 5.3 Calibration gate
+
 TARE / CALIBRATE are ignored unless the state machine is **IDLE**, so a
 boot-time TARE can't destroy a restored session's weight reference.
 
 ### 5.4 Restored sessions
+
 On boot-resume, the PID restarts only for DRYING sessions and only if the SHT31
 guard passes — a session resumed with a dead sensor vents, it doesn't heat.
+
+### 5.5 Load cell on dedicated Arduino Uno
+
+The HX711 is driven by a separate Arduino Uno, communicating with the ESP32
+controller over UART2 (9600 baud). This means:
+- The ESP32's WiFi/ESP-NOW is never blocked by HX711 timing.
+- The Uno persists both the calibration factor and tare offset in its own EEPROM.
+- The ESP32 mirrors the tare offset in NVS as part of the drying session, so a
+  session restore re-applies the same zero point even if the Uno was re-flashed.
+- If the Uno link fails, the controller detects this and switches to RH fallback
+  (monitoring only — auto-complete disabled, heating/venting unchanged).
 
 ---
 
@@ -121,7 +136,7 @@ must clear. See `bring-up-checklist.md` §4.5.
 
 - 220 VAC → 12 V 5 A PSU feeding a 12 V → 5 V 3 A buck converter; the 5 V rail
   feeds the ESP32's 5V pin (onboard regulator makes 3.3 V).
-- One common ground: 12 V PSU GND → buck GND → ESP32 GND → HX711 GND (tie HMI ground too, though it's wireless).
+- One common ground: 12 V PSU GND → buck GND → ESP32 GND → Uno GND → HX711 GND.
 - Never route 220 V wiring near signal pins; use cable glands / separate ducting.
 - Fuses accessible; thermal cutoff replaceable; clear labels on the enclosure.
 - Live-wiring rule: **always unplug mains before opening or servicing.**
@@ -139,6 +154,7 @@ must clear. See `bring-up-checklist.md` §4.5.
 | WiFi/ESP-NOW loss | Control link lost | Controller runs autonomously (state machine keeps safety rules) | Drying continues safely; HMI stale |
 | Command burst floods controller | Dropped/lost commands | 8-slot ring buffer | No loss |
 | Brown-out | Random SSR state | 5 V buck ≥ 3 A + bulk capacitance; watchdog resets to safe boot | OFF at boot |
+| Uno link down / HX711 fails | No weight data → bad water loss | RH fallback (monitoring only); auto-complete disabled; heating/venting unchanged | Safe drying continues; HMI shows estimates |
 
 ---
 

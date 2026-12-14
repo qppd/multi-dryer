@@ -1,9 +1,9 @@
 # RH Fallback — Drying Estimates When the Load Cell Fails
 
-The load cell is the primary water-loss sensor. If the HX711 stops responding,
-is disconnected, or gets stuck at `0.00 kg`, the controller switches to a
-**Relative-Humidity (RH) based fallback** so drying can continue safely while the
-HMI still shows a useful trend.
+The load cell is the primary water-loss sensor. If the HX711 (via Arduino Uno)
+stops responding, is disconnected, or gets stuck at `0.00 kg`, the controller
+switches to a **Relative-Humidity (RH) based fallback** so drying can continue
+safely while the HMI still shows a useful trend.
 
 > **This is an estimate, not a measurement.** The fallback never fabricates a
 > weight and never replaces a real reading. The HMI labels every fallback value
@@ -12,7 +12,7 @@ HMI still shows a useful trend.
 
 Implementation:
 
-- Estimator: `src/latest/new/MultiDryerController/MultiDryerController/RH_ESTIMATOR.h`
+- Estimator: `src/MultiDryerController/MultiDryerController/RH_ESTIMATOR.h`
 - State machine / triggers / recovery: `.../DRYER_STATE.h`
 - Status packet fields: [`../api/espnow-protocol.md`](../api/espnow-protocol.md) §2
 
@@ -24,7 +24,7 @@ A session enters RH fallback when **either** condition becomes true:
 
 | Condition | Counter / threshold | Typical cause |
 |---|---|---|
-| Consecutive `0.00 kg` readings | `loadCellZeroStreak >= 5` (`DRYER_ZERO_STREAK_TICKS`) | HX711 unplugged, load cell railed, stuck conversion |
+| Consecutive `0.00 kg` readings | `loadCellZeroStreak >= 5` (`DRYER_ZERO_STREAK_TICKS`) | HX711 unplugged, load cell railed, stuck conversion, Uno link down |
 | Load-cell fault | `untrustedTicks >= 5` (`DRYER_SENSOR_FAULT_TICKS`) or an implausible water-loss jump | No conversions, non-finite samples, wild jumps |
 
 A reading counts as "zero" when it is finite and `weight <= 0.01 kg`
@@ -258,20 +258,24 @@ Result: **28 passed, 0 failed** (2026-12-08). Covered:
 |---|---|---|
 | Controller | `esp32:esp32:esp32` | ✅ 958 237 bytes (73 %), globals 44 760 (13 %) |
 | HMI | `esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=huge_app` | ✅ 1 452 289 bytes (46 %), globals 93 320 (28 %) |
+| Load-cell node | `arduino:avr:uno` | ✅ HX711_ADC by Olav Kallhovd required |
 
 Build commands (bundled `arduino-cli`):
 
 ```powershell
 arduino-cli compile --fqbn esp32:esp32:esp32 `
-  "src\latest\new\MultiDryerController\MultiDryerController"
+  "src\MultiDryerController\MultiDryerController"
 
 arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=huge_app" `
-  "src\latest\new\MultiDryerHMI"
+  "src\MultiDryerHMI"
+
+arduino-cli compile --fqbn arduino:avr:uno `
+  "src\MultiDryerUno\MultiDryerUno"
 ```
 
 ### 8.3 Bench checks still required
 
-- Pull the HX711 data line mid-session → verify `RH FALLBACK` appears after
+- Pull the HX711 data line / Uno link mid-session → verify `RH FALLBACK` appears after
   5 s, water loss/EDT show `~`, heater/fans keep running, and no COMPLETE popup.
 - Reconnect the HX711 → verify recovery after ~10 s and normal water loss.
 - Start with the HX711 disconnected → verify fallback start and later re-anchor.

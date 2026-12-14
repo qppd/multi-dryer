@@ -5,9 +5,8 @@ low-latency link built into the ESP32. There is **no wired connection** (no UART
 no I2C) between the controller and the HMI.
 
 - **Shared header:** `espnow_protocol.h` — **byte-identical** in
-  `src/latest/new/MultiDryerController/MultiDryerController/` and
-  `src/latest/new/MultiDryerHMI/`. Keep both copies in sync when changing the
-  protocol.
+  `src/MultiDryerController/MultiDryerController/` and
+  `src/MultiDryerHMI/`. Keep both copies in sync when changing the protocol.
 - **Wi-Fi channel:** `ESPNOW_WIFI_CHANNEL` = 1 on both sides.
 - **Mode:** both boards run `WiFi.mode(WIFI_STA)` (no network connection needed).
 
@@ -47,7 +46,7 @@ for the machine state.
 | `flags` | uint8_t | 1 | `FLAG_*` bitmask — see [§5](#5-status-flags) |
 | `temperature` | float | 4 | Chamber temperature, °C (SHT31) |
 | `humidity` | float | 4 | Humidity, % (SHT31) |
-| `weight` | float | 4 | Current product weight, kg (HX711, 1 Hz cache) |
+| `weight` | float | 4 | Current product weight, kg (HX711 via Arduino Uno, 1 Hz cache) |
 | `waterLoss` | float | 4 | Water lost so far, % of initial weight. **Actual load-cell value; frozen at the last trustworthy sample during RH fallback.** |
 | `setpoint` | float | 4 | Target temperature, °C |
 | `waterLossTarget` | float | 4 | Auto-complete target, % (0 = disabled) |
@@ -75,7 +74,7 @@ for the machine state.
 
 | Value | Mode | Meaning |
 |---|---|---|
-| 0 | `CALC_MODE_LOADCELL` | Water loss and EDT come from the HX711 load cell |
+| 0 | `CALC_MODE_LOADCELL` | Water loss and EDT come from the HX711 load cell (via Arduino Uno) |
 | 1 | `CALC_MODE_RH_FALLBACK` | Load cell failed; water loss/progress/EDT are RH-based **estimates** |
 
 ### 2.2 RH fallback status (`rhStatus`)
@@ -125,9 +124,9 @@ Method, trigger conditions and recovery logic:
 | 0x41 | `CMD_CALIBRATE_SCALE` | known weight kg | Two-point calibration (**blocked unless IDLE**) |
 | 0x50 | `CMD_SENSOR_TEST` | — | Forces an immediate status packet (sensor check) |
 
-> **TARE/CALIBRATE are gated to the IDLE state.** The HMI sends a TARE at every
-> boot; if a session is active (or was restored from NVS), the TARE is ignored so
-> it can't destroy the restored zero reference.
+> **TARE/CALIBRATE are gated to the IDLE state.** The HMI no longer sends a TARE
+> at boot; if a session is active (or was restored from NVS), the TARE is
+> ignored so it can't destroy the restored zero reference.
 
 ---
 
@@ -181,10 +180,10 @@ Bitmask in `EspNowStatusPacket.flags` — reflects the **real SSR output state**
 
 1. Boot the controller → copy the line
    `[ESP-NOW] Controller MAC (copy to HMI CONTROLLER_PEER_MAC): XX:XX:XX:XX:XX:XX`.
-2. Paste it into `CONTROLLER_PEER_MAC` in `src/latest/new/MultiDryerHMI/serial_protocol.cpp`, re-flash the HMI.
+2. Paste it into `CONTROLLER_PEER_MAC` in `src/MultiDryerHMI/serial_protocol.cpp`, re-flash the HMI.
 3. Boot the HMI → copy `[HMI] HMI MAC (paste into controller HMI_PEER_MAC): XX:XX:XX:XX:XX:XX`
    (the same address is also printed early as `[HMI] MAC (factory)`).
-4. Paste it into `HMI_PEER_MAC` in `src/latest/new/MultiDryerController/MultiDryerController/espnow_link.h`, re-flash the controller.
+4. Paste it into `HMI_PEER_MAC` in `src/MultiDryerController/MultiDryerController/espnow_link.h`, re-flash the controller.
 
 Expected serial output when paired:
 

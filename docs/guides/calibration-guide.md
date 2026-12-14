@@ -4,7 +4,7 @@ How to calibrate the HX711 + load cell on the Multi Dryer controller, and how
 the calibration persists.
 
 > Implementation: [`src/MultiDryerController/LOADCELL_CONFIG.h`](../../src/MultiDryerController/LOADCELL_CONFIG.h)
-> (HX711_ADC by Olav Kallhovd, reads in kg, factor persisted in NVS).
+> (HX711_ADC by Olav Kallhovd, reads in kg, factor persisted in EEPROM on the Arduino Uno).
 
 ---
 
@@ -15,25 +15,22 @@ kilograms:
 
 | Value | What it is | Where it lives |
 |---|---|---|
-| **Calibration factor** | Counts per kg (`loadCell.getCalFactor()`) — scales raw ADC counts to weight | NVS namespace `loadcell`, key `factor_v2` |
-| **Offset (zero reference)** | The raw count read with nothing on the scale (`loadCell.getTareOffset()`) | NVS namespace `drying`, key `hxoff` (saved with every drying session) |
+| **Calibration factor** | Counts per kg (`loadCell.getCalFactor()`) — scales raw ADC counts to weight | Arduino Uno EEPROM (persisted across power cycles) |
+| **Offset (zero reference)** | The raw count read with nothing on the scale (`loadCell.getTareOffset()`) | Arduino Uno EEPROM + mirrored to ESP32 NVS (session restore) |
 
-> This rig uses **4× 50 kg load cells wired as a summed full-bridge** on the one
-> HX711 channel (200 kg total capacity). The procedure below calibrates the
-> combined signal — exactly the same as with a single cell.
+This rig uses **4× 50 kg load cells wired as a summed full-bridge** on an
+Arduino Uno running the HX711_ADC library (200 kg total capacity). The Uno
+sends weight to the ESP32 over UART2 at ~6.7 Hz; the controller caches the
+last sample for the 1 Hz status packet and water-loss math.
 
-- **Factor** is set by `CALIBRATE:<kg>` and restored automatically on boot.
+- **Factor** is set by `CALIBRATE:<kg>` from the HMI, and restored automatically on Uno boot.
 - **Offset** is set by `TARE`. It is *also* captured with every drying session
   (with the initial weight), so a mid-drying reboot restores the exact zero
   reference — no re-tare, even after a power cycle.
-- **Boot behavior:** the controller initializes the HX711 **before** Wi-Fi/
-  ESP-NOW, because HX711_ADC bit-bangs the read and the radio should not be
-  running during bring-up. It auto-tares only when **no session** was restored.
-  If a session is active, the saved zero reference is kept (the HMI's boot-time
-  TARE is ignored). This also means a controller-only reboot — e.g. after
-  flashing, while the HMI stays on — still displays weight instead of sitting
-  at `0.0 kg` with an unset offset. The HMI's one-shot boot TARE can arrive
-  before ESP-NOW is up; the automatic IDLE tare covers that case.
+- **Boot behavior:** the Arduino Uno initializes the HX711 **before** any serial
+  communication, because HX711_ADC bit-bangs the read. It auto-tares only when
+  **no session** was restored (controller's `initLoadCell()` sends a TARE if no
+  session is active at boot).
 
 > ⚠️ **TARE / CALIBRATE are only accepted while the state machine is IDLE.**
 > If a session is active (or was restored), the commands are ignored — this
@@ -53,7 +50,8 @@ kilograms:
 ## 3. Prerequisites
 
 - [ ] Controller running, state machine **IDLE** (no session active — check the HMI dashboard shows IDLE).
-- [ ] HX711 powered and connected (DOUT→GPIO 33, SCK→GPIO 32) — serial should say `HX711 load cell ready (kg)`.
+- [ ] Arduino Uno flashed with `MultiDryerUno.ino`, HX711 powered and connected (DOUT→D4, SCK→D5, VCC→5V, GND→GND) — Uno serial should say `HX711 ready: …`.
+- [ ] UART2 link working: ESP32 GPIO17 → Uno D8 (TX), Uno D7 → ESP32 GPIO16 via 1k/2k divider; common GND.
 - [ ] A known-weight object (a verified 1 kg, 2 kg, or 5 kg weight; a digital kitchen scale to check anything else).
 - [ ] Nothing resting on the scale, and the platform must be **free to move** (not touching the enclosure).
 
@@ -65,12 +63,14 @@ The HMI sends the same commands over ESP-NOW (`CMD_TARE_SCALE` /
 `CMD_CALIBRATE_SCALE`); the diagnostics screen is the usual place.
 
 ### Step 1 — Tare (zero)
+
 1. Make sure the scale is **empty** and the platform is stable.
-2. Send **TARE** (HMI diagnostics button, or `CMD_TARE_SCALE`).
+2. Send **TARE** (HMI diagnostics button, or `CMD_TARE_SCALE` via serial).
 3. Expected serial: `OK. Place known weight, then send CALIBRATE:<kg>.`
 4. Expected HMI weight: **0.000 kg** (give it ~1 s to settle).
 
 ### Step 2 — Place the known weight
+
 1. Center the known weight on the platform.
 2. Wait ~2 s for the reading to stabilize.
 3. Confirm the HMI shows roughly the known weight (it won't be exact yet — that's what Step 3 fixes).
@@ -79,17 +79,19 @@ The HMI sends the same commands over ESP-NOW (`CMD_TARE_SCALE` /
 > reference weight you actually place on the platform.
 
 ### Step 3 — Calibrate with the known mass
+
 1. Send **CALIBRATE** with the known mass in kg (e.g. `CALIBRATE:2` for a 2 kg weight).
 2. Expected serial:
    ```
    --- Calibration complete ---
    Calibration factor: <value>
    Reading now       : <kg> kg
-   Factor saved to NVS. Will be restored on next power-up.
+   Factor saved to Uno EEPROM. Will be restored on next power-up.
    ```
 3. Expected HMI weight: the reading should now match the known weight within ±2%.
 
 ### Step 4 — Verify
+
 1. Remove the weight → HMI returns to ~0.000 kg (re-tare if slightly off).
 2. Put the weight back → reads the known mass.
 3. Repeat once more — readings must be repeatable.
@@ -105,25 +107,16 @@ The HMI sends the same commands over ESP-NOW (`CMD_TARE_SCALE` /
 
 ## 5. How the factor is stored
 
+On the Arduino Uno (EEPROM):
+
 ```cpp
-// LOADCELL_CONFIG.h
-Preferences prefs;
-prefs.begin("loadcell", false);          // read-write
-prefs.putFloat("factor_v2", loadCell.getCalFactor());
-prefs.end();
+// MultiDryerUno.ino
+EEPROM.put(CAL_EEPROM_ADDR, newFactor);   // address 0, float (counts/gram)
 ```
 
-- Stored in **NVS** (wear-leveled, native ESP32 storage) — the Nano baseline's
-  EEPROM equivalent.
-- **Restored on boot** in `initLoadCell()` if the saved value is valid
-  (finite and non-zero); otherwise the default factor `-10697.956054f` is used
-  and serial reminds you to calibrate.
-- The key is `factor_v2` (not `factor`): the previous firmware used a different
-  HX711 library whose saved factor had the opposite meaning (kg/count instead
-  of counts/kg). Using a new key means an old value can never be misread as a
-  huge weight — **recalibrate once after flashing this firmware**.
-- The factor is **not** affected by drying sessions (session NVS only stores
-  the offset/zero reference).
+- Stored in **EEPROM** — survives power cycles and Uno re-flashes that don't erase EEPROM.
+- The default factor is `-10697.956054f / 1000.0f` counts/g (equivalent to the Multi Dryer's known 200 kg cell value converted to grams). It is only used until a calibration is stored.
+- The factor is **not** affected by drying sessions (session NVS only stores the offset/zero reference).
 
 ---
 
@@ -131,8 +124,8 @@ prefs.end();
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `WARNING: HX711 not responding!` at boot (the firmware retries once after a power cycle) | Wiring / power / HX711 latched in power-down | Check DOUT=33, SCK=32, VCC=3V3/5V, GND. If it only fails when ESP-NOW is active, set `SCK_DISABLE_INTERRUPTS 1` (and optionally `SCK_DELAY 1`) in the HX711_ADC `config.h`; this firmware also brackets each read with `noInterrupts()` |
-| `HX711 not ready - no reading` after boot | No conversions arriving | Check the boot log for the printed `DOUT=33 SCK=32` line and the retry result; re-seat the HX711 connectors |
+| `WARNING: HX711 not responding!` at Uno boot | Wiring / power / HX711 latched in power-down | Check DOUT=D4, SCK=D5, VCC=5V, GND. Uno USB serial will show the retry result. |
+| `HX711 not ready - no reading` after Uno boot | No conversions arriving | Check the boot log for the printed `DOUT=4 SCK=5` line and the retry result; re-seat the HX711 connectors |
 | Weight reads **negative** | Wrong factor sign, or clamped noise | Re-calibrate; `readLoadCell()` clamps negatives to 0 anyway |
 | Reading off by a consistent **%** | Stale factor (e.g. after platform change) | Re-run CALIBRATE with a known weight |
 | Reading off by a consistent **amount** | Offset drift (temperature, mechanical) | Re-TARE (IDLE only) |
@@ -155,6 +148,7 @@ Record every calibration so drift is visible over time:
 ## 8. Related
 
 - Load cell driver: [`LOADCELL_CONFIG.h`](../../src/MultiDryerController/LOADCELL_CONFIG.h)
+- Arduino Uno firmware: [`../../src/MultiDryerUno/MultiDryerUno.ino`](../../src/MultiDryerUno/MultiDryerUno.ino)
 - Wiring: [`../schematic/hardware-wiring.md`](../schematic/hardware-wiring.md) §2.3
 - Commands: [`../api/espnow-protocol.md`](../api/espnow-protocol.md) §3.1 (`0x40` TARE, `0x41` CALIBRATE)
 - Bring-up: [`bring-up-checklist.md`](bring-up-checklist.md) Phase 1.4
